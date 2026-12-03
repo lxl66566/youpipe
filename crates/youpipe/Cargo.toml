@@ -118,7 +118,6 @@ tokio            = { workspace = true, optional = true }
 youpipe-sys      = { workspace = true }
 
 [dev-dependencies]
-criterion         = { workspace = true }
 crossbeam-channel = { workspace = true }
 # Direct access for tests/handoff_channel.rs: the timeout park variants
 # (send_timeout/recv_timeout) of the vendored waker protocol are not
@@ -128,6 +127,7 @@ futures           = "0.3"
 # benches/common/alloc.rs: mallopt for the glibc allocator-policy pin.
 libc              = { workspace = true }
 rayon             = { workspace = true }
+tourbillon        = { workspace = true }
 tokio             = { workspace = true, features = ["io-util", "net", "test-util"] }
 
 # ── Concurrency-model testing ──

@@ -1,15 +1,14 @@
 //! Sharded terminal fan-in A/B (evidence bench for todo #1).
 //!
 //! Terminal topology under test: N terminal-stage workers → one output
-//! channel → the sole collector. `YOUPIPE_SHARDED_TERM=0/1` selects the
-//! channel shape (one shared MPSC ring vs one SPSC ring per worker) inside
-//! the SAME binary — drive verdicts with the runtime-knob A/B so recompile
-//! layout noise cannot leak in:
+//! channel → the sole collector. The `sharded` arm runs
+//! `with_sharded_terminal(true)` (one SPSC ring per worker), the `shared` arm
+//! the shared MPSC ring; both arms run in the SAME binary through an
+//! interleaved `ab_pair`, so recompile layout noise cannot leak into the
+//! verdict:
 //!
 //! ```sh
-//! perf/bench-suite/bench_ab.sh -a off=wt -b on=wt \
-//!     -E off=YOUPIPE_SHARDED_TERM=0 -E on=YOUPIPE_SHARDED_TERM=1 \
-//!     -B sharded_term -r 5 --per-id 'sharded_term/.*'
+//! cargo bench -p youpipe --bench sharded_term -- single_
 //! ```
 //!
 //! Every shape is forced onto the streaming topology by an inert
@@ -29,15 +28,15 @@
 //!   grouped-payload terminal (`.ordered().expand_emit` — one message per input, no message
 //!   amplification) so the scoped-default boundary is measurable.
 //!
-//! `cheap` (x+1) is the primary read: with near-zero per-item CPU the
-//! channel handoff dominates and the fan-in shape is directly visible;
-//! `cpu` (50 mul-adds) shows whether the effect survives realistic stages.
+//! `cheap` (x+1) is the primary read: with near-zero per-item CPU the channel handoff dominates and
+//! the fan-in shape is directly visible; `cpu` (50 mul-adds) shows whether the effect survives
+//! realistic stages.
 
 mod common;
 
-use std::hint::black_box as bb;
+use std::{hint::black_box as bb, sync::LazyLock};
 
-use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use tourbillon::RegistryBuilder;
 use youpipe::{CancellationToken, SyncStageOptions, stream};
 
 /// Per-item CPU cost aligned with `mixed_load`'s `youpipe_stream_cpu` anchor
@@ -54,245 +53,135 @@ fn bump(x: u64) -> u64 {
     bb(x.wrapping_add(1))
 }
 
-/// See `mixed_load::warm_clone` — the streaming engine takes ownership, so
-/// each iteration rebuilds the input in the untimed setup and pulls it into
-/// cache (a cold clone measures allocator/NT-store latency instead).
-fn warm_clone(src: &[u64]) -> Vec<u64> {
-    let v: Vec<u64> = src.to_vec();
-    let mut acc = 0u64;
-    for x in &v {
-        acc = acc.wrapping_add(*x);
-    }
-    bb(acc);
-    v
+/// Never cancelled: `with_cancel` only forces the streaming topology (fused
+/// pass-through declines), it must not change the work done.
+static CANCEL: LazyLock<CancellationToken> = LazyLock::new(CancellationToken::new);
+
+#[derive(Clone, Copy)]
+enum Shape {
+    SingleUnorderedCheap,
+    SingleUnorderedCpu,
+    SingleOrderedCpu,
+    Multi2Cpu,
+    Multi2Cheap,
+    Multi2OrderedCpu,
+    Multi3Cpu,
+    Workers2Cpu,
+    ExpandCheap,
+    ExpandCpu,
+    ExpandF4Cheap,
+    ExpandOrdered,
 }
 
-fn bench_sharded_term(c: &mut Criterion) {
-    // Never cancelled: `with_cancel` only forces the streaming topology
-    // (fused pass-through declines), it must not change the work done.
-    let cancel = CancellationToken::new();
-    let mut group = c.benchmark_group("sharded_term");
+impl Shape {
+    fn id(self) -> &'static str {
+        match self {
+            Self::SingleUnorderedCheap => "single_unordered_cheap",
+            Self::SingleUnorderedCpu => "single_unordered_cpu",
+            Self::SingleOrderedCpu => "single_ordered_cpu",
+            Self::Multi2Cpu => "multi2_cpu",
+            Self::Multi2Cheap => "multi2_cheap",
+            Self::Multi2OrderedCpu => "multi2_ordered_cpu",
+            Self::Multi3Cpu => "multi3_cpu",
+            Self::Workers2Cpu => "workers2_cpu",
+            Self::ExpandCheap => "expand_cheap",
+            Self::ExpandCpu => "expand_cpu",
+            Self::ExpandF4Cheap => "expand_f4_cheap",
+            Self::ExpandOrdered => "expand_ordered",
+        }
+    }
+}
+
+const SHAPES: [Shape; 12] = [
+    Shape::SingleUnorderedCheap,
+    Shape::SingleUnorderedCpu,
+    Shape::SingleOrderedCpu,
+    Shape::Multi2Cpu,
+    Shape::Multi2Cheap,
+    Shape::Multi2OrderedCpu,
+    Shape::Multi3Cpu,
+    Shape::Workers2Cpu,
+    Shape::ExpandCheap,
+    Shape::ExpandCpu,
+    Shape::ExpandF4Cheap,
+    Shape::ExpandOrdered,
+];
+
+fn run(shape: Shape, v: Vec<u64>, sharded: bool) -> Vec<u64> {
+    let s = stream(v)
+        .with_cancel(CANCEL.clone())
+        .with_sharded_terminal(sharded);
+    match shape {
+        Shape::SingleUnorderedCheap => s.stage(bump).run(),
+        Shape::SingleUnorderedCpu => s.stage(|x: u64| bb(cpu_work(x))).run(),
+        Shape::SingleOrderedCpu => s.stage(|x: u64| bb(cpu_work(x))).ordered().run(),
+        Shape::Multi2Cpu => s.stage(|x: u64| bb(cpu_work(x))).stage(bump).run(),
+        Shape::Multi2Cheap => s.stage(bump).stage(bump).run(),
+        Shape::Multi2OrderedCpu => s
+            .stage(|x: u64| bb(cpu_work(x)))
+            .stage(bump)
+            .ordered()
+            .run(),
+        Shape::Multi3Cpu => s
+            .stage(|x: u64| bb(cpu_work(x)))
+            .stage(|x: u64| bb(cpu_work(x)))
+            .stage(bump)
+            .run(),
+        Shape::Workers2Cpu => s
+            .stage_with(SyncStageOptions::new().workers(2), |x: u64| bb(cpu_work(x)))
+            .run(),
+        Shape::ExpandCheap => s
+            .expand_emit(|x: u64, out: &mut Vec<u64>| {
+                out.push(x);
+                out.push(x.wrapping_add(1));
+            })
+            .run(),
+        Shape::ExpandCpu => s
+            .expand_emit(|x: u64, out: &mut Vec<u64>| {
+                let y = bb(cpu_work(x));
+                out.push(y);
+                out.push(y.wrapping_add(1));
+            })
+            .run(),
+        Shape::ExpandF4Cheap => s
+            .expand_emit(|x: u64, out: &mut Vec<u64>| {
+                for i in 0..4 {
+                    out.push(x.wrapping_add(i));
+                }
+            })
+            .run(),
+        Shape::ExpandOrdered => s
+            .ordered()
+            .expand_emit(|x: u64, out: &mut Vec<u64>| {
+                out.push(x);
+                out.push(x.wrapping_add(1));
+            })
+            .run(),
+    }
+}
+
+fn main() {
+    common::init();
+    let mut builder = RegistryBuilder::new();
     for size in [1_000usize, 100_000] {
-        let data: Vec<u64> = (0..size as u64).collect();
-        group.throughput(Throughput::Elements(size as u64));
-
-        group.bench_with_input(
-            BenchmarkId::new("single_unordered_cheap", size),
-            &data,
-            |b, data| {
-                b.iter_batched(
-                    || warm_clone(data),
-                    |v| {
-                        let r = stream(v).with_cancel(cancel.clone()).stage(bump).run();
-                        bb(r)
+        let n = size as u64;
+        for shape in SHAPES {
+            // `sharded` = per-worker SPSC shards, `shared` = shared MPSC ring.
+            builder = builder.ab_pair(common::elements(
+                tourbillon::ab_pair_mut(
+                    &common::id(&format!("sharded_term/{}", shape.id()), size),
+                    move || (0..n).collect::<Vec<u64>>(),
+                    move |v: Vec<u64>| {
+                        bb(run(shape, v, true));
                     },
-                    BatchSize::PerIteration,
-                );
-            },
-        );
-
-        group.bench_with_input(
-            BenchmarkId::new("single_unordered_cpu", size),
-            &data,
-            |b, data| {
-                b.iter_batched(
-                    || warm_clone(data),
-                    |v| {
-                        let r = stream(v)
-                            .with_cancel(cancel.clone())
-                            .stage(|x: u64| bb(cpu_work(x)))
-                            .run();
-                        bb(r)
+                    move |v: Vec<u64>| {
+                        bb(run(shape, v, false));
                     },
-                    BatchSize::PerIteration,
-                );
-            },
-        );
-
-        group.bench_with_input(
-            BenchmarkId::new("single_ordered_cpu", size),
-            &data,
-            |b, data| {
-                b.iter_batched(
-                    || warm_clone(data),
-                    |v| {
-                        let r = stream(v)
-                            .with_cancel(cancel.clone())
-                            .stage(|x: u64| bb(cpu_work(x)))
-                            .ordered()
-                            .run();
-                        bb(r)
-                    },
-                    BatchSize::PerIteration,
-                );
-            },
-        );
-
-        group.bench_with_input(BenchmarkId::new("multi2_cpu", size), &data, |b, data| {
-            b.iter_batched(
-                || warm_clone(data),
-                |v| {
-                    let r = stream(v)
-                        .with_cancel(cancel.clone())
-                        .stage(|x: u64| bb(cpu_work(x)))
-                        .stage(bump)
-                        .run();
-                    bb(r)
-                },
-                BatchSize::PerIteration,
-            );
-        });
-
-        group.bench_with_input(BenchmarkId::new("multi2_cheap", size), &data, |b, data| {
-            b.iter_batched(
-                || warm_clone(data),
-                |v| {
-                    let r = stream(v)
-                        .with_cancel(cancel.clone())
-                        .stage(bump)
-                        .stage(bump)
-                        .run();
-                    bb(r)
-                },
-                BatchSize::PerIteration,
-            );
-        });
-
-        group.bench_with_input(
-            BenchmarkId::new("multi2_ordered_cpu", size),
-            &data,
-            |b, data| {
-                b.iter_batched(
-                    || warm_clone(data),
-                    |v| {
-                        let r = stream(v)
-                            .with_cancel(cancel.clone())
-                            .stage(|x: u64| bb(cpu_work(x)))
-                            .stage(bump)
-                            .ordered()
-                            .run();
-                        bb(r)
-                    },
-                    BatchSize::PerIteration,
-                );
-            },
-        );
-
-        group.bench_with_input(BenchmarkId::new("multi3_cpu", size), &data, |b, data| {
-            b.iter_batched(
-                || warm_clone(data),
-                |v| {
-                    let r = stream(v)
-                        .with_cancel(cancel.clone())
-                        .stage(|x: u64| bb(cpu_work(x)))
-                        .stage(|x: u64| bb(cpu_work(x)))
-                        .stage(bump)
-                        .run();
-                    bb(r)
-                },
-                BatchSize::PerIteration,
-            );
-        });
-
-        group.bench_with_input(BenchmarkId::new("workers2_cpu", size), &data, |b, data| {
-            b.iter_batched(
-                || warm_clone(data),
-                |v| {
-                    let r = stream(v)
-                        .with_cancel(cancel.clone())
-                        .stage_with(SyncStageOptions::new().workers(2), |x: u64| bb(cpu_work(x)))
-                        .run();
-                    bb(r)
-                },
-                BatchSize::PerIteration,
-            );
-        });
-
-        group.bench_with_input(BenchmarkId::new("expand_cheap", size), &data, |b, data| {
-            b.iter_batched(
-                || warm_clone(data),
-                |v| {
-                    let r = stream(v)
-                        .with_cancel(cancel.clone())
-                        .expand_emit(|x: u64, out: &mut Vec<u64>| {
-                            out.push(x);
-                            out.push(x.wrapping_add(1));
-                        })
-                        .run();
-                    bb(r)
-                },
-                BatchSize::PerIteration,
-            );
-        });
-
-        group.bench_with_input(BenchmarkId::new("expand_cpu", size), &data, |b, data| {
-            b.iter_batched(
-                || warm_clone(data),
-                |v| {
-                    let r = stream(v)
-                        .with_cancel(cancel.clone())
-                        .expand_emit(|x: u64, out: &mut Vec<u64>| {
-                            let y = bb(cpu_work(x));
-                            out.push(y);
-                            out.push(y.wrapping_add(1));
-                        })
-                        .run();
-                    bb(r)
-                },
-                BatchSize::PerIteration,
-            );
-        });
-
-        group.bench_with_input(
-            BenchmarkId::new("expand_f4_cheap", size),
-            &data,
-            |b, data| {
-                b.iter_batched(
-                    || warm_clone(data),
-                    |v| {
-                        let r = stream(v)
-                            .with_cancel(cancel.clone())
-                            .expand_emit(|x: u64, out: &mut Vec<u64>| {
-                                for i in 0..4 {
-                                    out.push(x.wrapping_add(i));
-                                }
-                            })
-                            .run();
-                        bb(r)
-                    },
-                    BatchSize::PerIteration,
-                );
-            },
-        );
-
-        group.bench_with_input(
-            BenchmarkId::new("expand_ordered", size),
-            &data,
-            |b, data| {
-                b.iter_batched(
-                    || warm_clone(data),
-                    |v| {
-                        let r = stream(v)
-                            .with_cancel(cancel.clone())
-                            .ordered()
-                            .expand_emit(|x: u64, out: &mut Vec<u64>| {
-                                out.push(x);
-                                out.push(x.wrapping_add(1));
-                            })
-                            .run();
-                        bb(r)
-                    },
-                    BatchSize::PerIteration,
-                );
-            },
-        );
+                )
+                .with_arm_names("sharded", "shared"),
+                n,
+            ));
+        }
     }
-    group.finish();
+    tourbillon::main_with(builder);
 }
-
-criterion_group! {
-    name = benches;
-    config = common::criterion();
-    targets = bench_sharded_term
-}
-criterion_main!(benches);

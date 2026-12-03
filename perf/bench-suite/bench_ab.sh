@@ -1,6 +1,14 @@
 #!/usr/bin/env bash
 # Interleaved (ABAB… / ABCABC…) criterion A/B runner with CPU pinning.
 #
+# SCOPE: criterion-based targets only. The youpipe grid runs on tourbillon
+# since the 2026-12 harness migration: same-workload variants are in-process
+# `ab_pair`s, cross-build A/Bs are `cargo bench -- --compare latest`, and the
+# runtime-knob form is `--worker-env` plus `--track-env <KEY>` (the knob's value
+# gates resume). This script still reproduces historical
+# (pre-migration) verdicts and the vendored fork crates, whose sources must
+# stay diffable against their upstreams.
+#
 # Why this exists (hard-won lessons, see docs/src/dev/benchmarks.md "measurement
 # traps"): back-to-back full-group passes have ±10% inter-run drift on this
 # machine, and `target/criterion` accumulates stale baseline subdirs that

@@ -15,7 +15,7 @@ name                   = "youpipe-st3"
 version.workspace      = true
 authors                = ["Serge Barral <serge.barral@asynchronics.com>"]
 edition                = "2021"
-# Upstream MSRV: 1.60; youpipe requires 1.85 anyway — see
+# Upstream MSRV: 1.60; youpipe requires 1.88 anyway — see
 # youpipe-concurrent-queue's comment.
 rust-version.workspace = true
 license                = "MIT OR Apache-2.0"

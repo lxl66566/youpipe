@@ -1,77 +1,75 @@
-//! Shared bench-harness configuration for all youpipe bench targets.
+//! Shared harness setup for every youpipe bench target.
 //!
-//! Full-suite runs with criterion's defaults (100 samples, 3 s warm-up,
-//! 5 s measurement per id) add up to >1 h wall time. The proven verdict
-//! methodology (see docs/benchmarks.md) is *interleaved* alternating A/B
-//! rounds at `--sample-size 20`: extra rounds beat extra samples-per-round
-//! on a machine with ±10 % inter-run drift, because interleaving cancels
-//! the drift while more samples in one pass cannot.
+//! tourbillon drives the measurement budget from the CLI (`--slice`,
+//! `--precision`, `--min-samples`, `--max-time`): `cargo bench` runs the ±2 %
+//! daily default, `cargo bench -- --precision 1` tightens a publish-grade read.
+//! The 16-sample solo floor stops a bimodal body from settling on one mode with
+//! four lucky samples; a mode that persists for a whole run is not salvageable
+//! from the harness side (see `channel_bench`'s module docs).
+//! Results are keyed by a fingerprint of the compiled bench binary, so an
+//! unchanged tree renders the stored numbers (`cached`) instead of re-measuring,
+//! and code changes are compared with `cargo bench -- --compare latest`.
 //!
-//! Defaults here target that methodology: 20 samples, 1 s warm-up, 2 s
-//! measurement (~3.5 s per bench id). Every knob is env-overridable so a
-//! deep dive on a single bench still gets the full treatment without code
-//! edits:
-//!
-//! ```sh
-//! BENCH_SAMPLE_SIZE=100 BENCH_WARMUP_MS=3000 BENCH_MEASUREMENT_MS=5000 \
-//!     cargo bench --bench sync_vs_rayon
-//! ```
-//!
-//! Two budgets are in active use (docs/src/dev/benchmarks/README.md
-//! "Suite budget"): this verdict default, and a quick tier — 10 samples,
-//! 0.5 s warm-up, 1 s measurement (~1.9 s per id) — which
-//! `perf/bench-suite/bench-full.sh` applies through these envs to sweep
-//! the whole timed suite (~10 min wall incl. the fork benches) before a
-//! release. Quick-tier reads are smoke-grade; verdicts stay on the
-//! interleaved A/B at this default.
-//!
-//! Fairness note: these knobs only change statistical resolution, never the
-//! benchmarked code path, and A/B runs always apply the same environment to
-//! both sides (perf/bench-suite does this by construction).
+//! The allocator pin below changes the measured code path (allocator policy),
+//! never the workload, and every side of an A/B runs it identically.
 
 mod alloc;
 
-use std::time::Duration;
+use tourbillon::{AbPairSpec, BenchSpec, Throughput};
 
-use criterion::Criterion;
-use youpipe::{ComputePool, KeepWarm};
-
-fn env_parse<T: std::str::FromStr>(key: &str, default: T) -> T {
-    std::env::var(key)
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(default)
+/// Canonical id for a criterion-style `<name>/<size>` row: a `size`-sliced
+/// family keeps its rows adjacent in the report and filterable by name.
+pub fn id(name: &str, size: impl std::fmt::Display) -> String {
+    format!("{name}/{size}")
 }
 
-/// Same-binary A/B gate for the caller-declared keep-warm hint (todo #40):
-/// with `YOUPIPE_KEEPWARM_HINT=on` and `arm`, the driver plays the
-/// documented batch-streaming producer — it holds
-/// `ComputePool::global().keep_warm()` across the whole timed loop. The env
-/// only toggles the declaration site (the established no-recompile rule for
-/// scheduler-class A/B, see `bench_ab.sh -E`); the guard code is exactly
-/// what a user writes. Call it only in the tight-gap (µs-batch) cells: the
-/// ms-cadence cells are the documented wrong shape for the hint, and their
-/// staying flat with the env on is the harness-scoping control of the #40
-/// gate grid.
-// `common` is included per bench target; only `sync_vs_rayon` and
-// `mixed_load` carry keep-warm declaration sites today.
-#[allow(dead_code)]
-pub fn keep_warm_hint(arm: bool) -> Option<KeepWarm> {
-    if arm && std::env::var("YOUPIPE_KEEPWARM_HINT").as_deref() == Ok("on") {
-        Some(ComputePool::global().keep_warm())
-    } else {
-        None
+/// Per-iteration work volume carried by both registration forms.
+pub trait ThroughputSpec {
+    fn throughput(self, throughput: Throughput) -> Self;
+}
+
+impl ThroughputSpec for BenchSpec {
+    fn throughput(self, throughput: Throughput) -> Self {
+        self.throughput(throughput)
     }
 }
 
-/// Build the shared `Criterion` config (see module docs).
-pub fn criterion() -> Criterion {
+impl ThroughputSpec for AbPairSpec {
+    fn throughput(self, throughput: Throughput) -> Self {
+        self.throughput(throughput)
+    }
+}
+
+/// Declare the per-iteration work volume of a row.
+pub fn elements<T: ThroughputSpec>(spec: T, n: u64) -> T {
+    spec.throughput(Throughput::Elements(n))
+}
+
+/// Process-wide harness entry: pin the allocator before the first timed
+/// allocation.
+pub fn init() {
     alloc::pin_glibc_allocator();
-    Criterion::default()
-        .sample_size(env_parse("BENCH_SAMPLE_SIZE", 20))
-        .warm_up_time(Duration::from_millis(env_parse("BENCH_WARMUP_MS", 1_000)))
-        .measurement_time(Duration::from_millis(env_parse(
-            "BENCH_MEASUREMENT_MS",
-            2_000,
-        )))
+}
+
+/// Same-binary A/B gate for the caller-declared keep-warm hint (todo #40).
+///
+/// With `YOUPIPE_KEEPWARM_HINT=on` the driver plays the documented
+/// batch-streaming producer: the bench setup holds
+/// `ComputePool::global().keep_warm()` across the whole timed loop. The env
+/// only toggles the declaration site (the established no-recompile rule for
+/// scheduler-class A/B: `cargo bench -- --compare latest --worker-env
+/// YOUPIPE_KEEPWARM_HINT=on --track-env YOUPIPE_KEEPWARM_HINT`); the guard code
+/// is exactly what a user writes.
+/// Call it only in the tight-gap (µs-batch) cells: the ms-cadence cells are
+/// the documented wrong shape for the hint, and their staying flat with the
+/// env on is the harness-scoping control of the #40 gate grid.
+// `common` is included per bench target; only `sync_vs_rayon` and
+// `mixed_load` carry keep-warm declaration sites today.
+#[allow(dead_code)]
+pub fn keep_warm_hint(arm: bool) -> Option<youpipe::KeepWarm> {
+    if arm && std::env::var("YOUPIPE_KEEPWARM_HINT").as_deref() == Ok("on") {
+        Some(youpipe::ComputePool::global().keep_warm())
+    } else {
+        None
+    }
 }

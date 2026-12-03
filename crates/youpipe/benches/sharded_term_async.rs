@@ -1,26 +1,24 @@
 //! Async sharded terminal fan-in A/B (evidence bench for todo #1 residual
 //! (c)): the async terminal's driver tasks (`io_concurrency` in-flight items
 //! multiplexed over at most one driver per runtime worker) → one output
-//! channel → the sole async collector. `YOUPIPE_SHARDED_TERM_ASYNC=0/1`
-//! selects the channel shape (one shared MPSC async ring vs one async shard
-//! ring per driver group, shards capped at the runtime's worker threads)
-//! inside the SAME binary — drive verdicts with the runtime-knob A/B so
-//! recompile layout noise cannot leak in:
+//! channel → the sole async collector.
+//!
+//! The async terminal has no per-pipeline config tier, so the shape is
+//! selected by `YOUPIPE_SHARDED_TERM_ASYNC=0/1` and the verdict is a
+//! runtime-knob A/B over a stored run of the SAME binary:
 //!
 //! ```sh
-//! perf/bench-suite/bench_ab.sh -a off=wt -b on=wt \
-//!     -E off=YOUPIPE_SHARDED_TERM_ASYNC=0 \
-//!     -E on=YOUPIPE_SHARDED_TERM_ASYNC=1 \
-//!     -B sharded_term_async -r 5 --per-id \
-//!     sharded_term_async/async0_cheap sharded_term_async/async1_cheap \
-//!     sharded_term_async/async1_cpu sharded_term_async/async1_ordered_cpu
+//! YOUPIPE_SHARDED_TERM_ASYNC=0 cargo bench -p youpipe --bench sharded_term_async
+//! cargo bench -p youpipe --bench sharded_term_async -- \
+//!     --track-env YOUPIPE_SHARDED_TERM_ASYNC \
+//!     --compare latest --worker-env YOUPIPE_SHARDED_TERM_ASYNC=1
 //! ```
 //!
-//! Ids must be listed explicitly: `--per-id` iterates the filter LIST, so a
-//! single `'sharded_term_async/.*'` fragment silently degrades to ONE
-//! combined criterion pass per round (found when re-running this bench —
-//! the combined and true per-id halves agreed, so the verdict held; the
-//! command above is the strict form).
+//! The candidate worker gets the env override, the cached baseline replays
+//! under the parent's environment, so the verdict isolates the channel shape.
+//! `--track-env` folds the knob's value into the resume identity: without it a
+//! stored result measured under one side would resume silently on the other.
+//!
 //! Shape selection avoids the known bistable convoy cells (todo #4,
 //! streaming.md "Convoy collapse forensics"): two sync prefixes feeding
 //! `stage_async` flip between fast and collapsed modes and would drown the
@@ -39,9 +37,9 @@
 
 mod common;
 
-use std::hint::black_box as bb;
+use std::{hint::black_box as bb, sync::LazyLock};
 
-use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use tourbillon::RegistryBuilder;
 use youpipe::{CancellationToken, stream};
 
 fn cpu_work(x: u64) -> u64 {
@@ -56,97 +54,76 @@ fn bump(x: u64) -> u64 {
     bb(x.wrapping_add(1))
 }
 
-/// See `mixed_load::warm_clone` — the streaming engine takes ownership, so
-/// each iteration rebuilds the input in the untimed setup and pulls it into
-/// cache (a cold clone measures allocator/NT-store latency instead).
-fn warm_clone(src: &[u64]) -> Vec<u64> {
-    let v: Vec<u64> = src.to_vec();
-    let mut acc = 0u64;
-    for x in &v {
-        acc = acc.wrapping_add(*x);
-    }
-    bb(acc);
-    v
-}
+/// Never cancelled: `with_cancel` only forces the sync prefix off the fused
+/// pass-through, it must not change the work done.
+static CANCEL: LazyLock<CancellationToken> = LazyLock::new(CancellationToken::new);
 
-fn bench_sharded_term_async(c: &mut Criterion) {
-    // Never cancelled: `with_cancel` only forces the sync prefix off the
-    // fused pass-through, it must not change the work done.
-    let cancel = CancellationToken::new();
-    let mut group = c.benchmark_group("sharded_term_async");
+fn main() {
+    common::init();
+    let mut builder = RegistryBuilder::new();
     for size in [1_000usize, 100_000] {
-        let data: Vec<u64> = (0..size as u64).collect();
-        group.throughput(Throughput::Elements(size as u64));
-
-        group.bench_with_input(BenchmarkId::new("async1_cheap", size), &data, |b, data| {
-            b.iter_batched(
-                || warm_clone(data),
-                |v| {
-                    let r = stream(v)
-                        .with_cancel(cancel.clone())
-                        .stage(bump)
-                        .stage_async(|x: u64| async move { bb(x.wrapping_add(1)) })
-                        .run();
-                    bb(r)
-                },
-                BatchSize::PerIteration,
-            );
-        });
-
-        group.bench_with_input(BenchmarkId::new("async1_cpu", size), &data, |b, data| {
-            b.iter_batched(
-                || warm_clone(data),
-                |v| {
-                    let r = stream(v)
-                        .with_cancel(cancel.clone())
-                        .stage(|x: u64| bb(cpu_work(x)))
-                        .stage_async(|x: u64| async move { bb(cpu_work(x)) })
-                        .run();
-                    bb(r)
-                },
-                BatchSize::PerIteration,
-            );
-        });
-
-        group.bench_with_input(
-            BenchmarkId::new("async1_ordered_cpu", size),
-            &data,
-            |b, data| {
-                b.iter_batched(
-                    || warm_clone(data),
-                    |v| {
+        let n = size as u64;
+        let data = move || (0..n).collect::<Vec<u64>>();
+        builder = builder
+            .bench(common::elements(
+                tourbillon::bench_with_setup_mut(
+                    &common::id("sharded_term_async/async1_cheap", size),
+                    data,
+                    move |v: Vec<u64>| {
                         let r = stream(v)
-                            .with_cancel(cancel.clone())
+                            .with_cancel(CANCEL.clone())
+                            .stage(bump)
+                            .stage_async(|x: u64| async move { bb(x.wrapping_add(1)) })
+                            .run();
+                        bb(r);
+                    },
+                ),
+                n,
+            ))
+            .bench(common::elements(
+                tourbillon::bench_with_setup_mut(
+                    &common::id("sharded_term_async/async1_cpu", size),
+                    data,
+                    move |v: Vec<u64>| {
+                        let r = stream(v)
+                            .with_cancel(CANCEL.clone())
+                            .stage(|x: u64| bb(cpu_work(x)))
+                            .stage_async(|x: u64| async move { bb(cpu_work(x)) })
+                            .run();
+                        bb(r);
+                    },
+                ),
+                n,
+            ))
+            .bench(common::elements(
+                tourbillon::bench_with_setup_mut(
+                    &common::id("sharded_term_async/async1_ordered_cpu", size),
+                    data,
+                    move |v: Vec<u64>| {
+                        let r = stream(v)
+                            .with_cancel(CANCEL.clone())
                             .stage(|x: u64| bb(cpu_work(x)))
                             .stage_async(|x: u64| async move { bb(cpu_work(x)) })
                             .ordered()
                             .run();
-                        bb(r)
+                        bb(r);
                     },
-                    BatchSize::PerIteration,
-                );
-            },
-        );
-
-        group.bench_with_input(BenchmarkId::new("async0_cheap", size), &data, |b, data| {
-            b.iter_batched(
-                || warm_clone(data),
-                |v| {
-                    let r = stream(v)
-                        .stage_async(|x: u64| async move { bb(x.wrapping_add(1)) })
-                        .run();
-                    bb(r)
-                },
-                BatchSize::PerIteration,
-            );
-        });
+                ),
+                n,
+            ))
+            .bench(common::elements(
+                tourbillon::bench_with_setup_mut(
+                    &common::id("sharded_term_async/async0_cheap", size),
+                    data,
+                    move |v: Vec<u64>| {
+                        let r = stream(v)
+                            .stage_async(|x: u64| async move { bb(x.wrapping_add(1)) })
+                            .run();
+                        bb(r);
+                    },
+                ),
+                n,
+            ));
     }
-    group.finish();
+    tourbillon::main_with(builder);
 }
-
-criterion_group! {
-    name = benches;
-    config = common::criterion();
-    targets = bench_sharded_term_async
-}
-criterion_main!(benches);

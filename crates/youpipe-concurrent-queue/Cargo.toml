@@ -21,7 +21,7 @@ authors                = [
   "John Nunley <dev@notgull.net>"
 ]
 edition                = "2021"
-# Upstream MSRV: 1.60 — youpipe requires 1.85 anyway, and a lower declared
+# Upstream MSRV: 1.60 — youpipe requires 1.88 anyway, and a lower declared
 # MSRV makes clippy's workspace-wide clippy.toml warn on every
 # `cargo clippy --workspace`.
 rust-version.workspace = true

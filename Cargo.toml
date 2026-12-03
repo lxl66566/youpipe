@@ -24,7 +24,7 @@ default-members = ["crates/youpipe", "crates/youpipe-sys"]
 [workspace.package]
 version      = "0.10.0"
 edition      = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 repository   = "https://github.com/lxl66566/youpipe"
 license      = "Apache-2.0"
 
@@ -40,6 +40,10 @@ log               = "0.4"
 loom              = "0.7"
 rayon             = "1"
 tokio             = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+# Adaptive bench harness (interleaved A/B + fingerprinted result cache);
+# replaces criterion for the youpipe bench targets. criterion stays for the
+# fork benches and the perf-counter bench crate.
+tourbillon        = "0.4.0"
 
 # path+version dual declaration: local builds resolve the path, published
 # manifests the registry version (docs/src/dev/publishing.md). Bump these

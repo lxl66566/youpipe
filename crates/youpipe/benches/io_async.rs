@@ -16,35 +16,13 @@
 
 mod common;
 
-use std::{hint::black_box as bb, time::Duration};
+use std::{hint::black_box as bb, sync::Arc, time::Duration};
 
-use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use tourbillon::RegistryBuilder;
+
+/// One item of the mixed CPU+IO shapes.
+type MixedItem = ((u64, u32), Duration);
 use youpipe::{PipelineConfig, TokioPool, stream};
-
-/// Warm-clone discipline shared with `async_vs_tokio.rs` / `unbalanced.rs`:
-/// rebuild the owned input in the (untimed) setup and touch it so it is
-/// cache-resident — an in-loop clone would measure allocator/memcpy latency
-/// instead of the framework (glibc's large memcpy uses non-temporal stores;
-/// see docs/benchmarks.md).
-fn warm_clone_tasks(src: &[(u64, Duration)]) -> Vec<(u64, Duration)> {
-    let v = src.to_vec();
-    let mut acc = 0u64;
-    for (x, _) in &v {
-        acc = acc.wrapping_add(*x);
-    }
-    bb(acc);
-    v
-}
-
-fn warm_clone_mixed(src: &[((u64, u32), Duration)]) -> Vec<((u64, u32), Duration)> {
-    let v = src.to_vec();
-    let mut acc = 0u64;
-    for ((x, _), _) in &v {
-        acc = acc.wrapping_add(*x);
-    }
-    bb(acc);
-    v
-}
 
 /// CPU work, variable cost controlled by `iters`.
 fn cpu_work(x: u64, iters: u32) -> u64 {
@@ -116,8 +94,12 @@ fn num_cpus() -> usize {
 
 // ── Pure IO: async (yielding) vs blocking ──
 
-fn bench_pure_io_async(c: &mut Criterion) {
-    let mut group = c.benchmark_group("io_async_pure");
+fn main() {
+    common::init();
+    let mut builder = RegistryBuilder::new();
+
+    // ── Pure IO: async (yielding) vs blocking ──
+    //
     // 200 anchors the latency-dominated regime (<= 1 item per consumer at
     // io_concurrency 512); 2000 adds a steady-state row where each consumer
     // task processes several items — the regime the async consumers'
@@ -125,111 +107,102 @@ fn bench_pure_io_async(c: &mut Criterion) {
     // latency regime as 200 and interpolates monotonically to 2000, so it
     // was dropped from the grid.
     for size in [200_usize, 2000] {
+        let n = size as u64;
         let tasks = skewed_io(size);
-        group.throughput(Throughput::Elements(size as u64));
 
         // youpipe run_async: M:N concurrency via the async runtime. The async
-        // pool is built once and reused across iterations (runtime creation is
-        // ~ms and would otherwise dominate smaller sizes).
-        {
-            let pool = TokioPool::build(num_cpus()).expect("async runtime");
-            let pool_handle = pool.handle().clone();
-            group.bench_with_input(
-                BenchmarkId::new("youpipe_async", size),
-                &tasks,
-                |b, tasks| {
-                    b.iter_batched(
-                        || warm_clone_tasks(tasks),
-                        |v| {
-                            let r = stream(v)
-                                .with_config(PipelineConfig::default().with_io_concurrency(512))
-                                .with_async_pool(TokioPool::new(pool_handle.clone()))
-                                .stage_async(|(x, dur): (u64, Duration)| async move {
-                                    async_io(x, dur).await
-                                })
-                                .run();
-                            bb(r)
-                        },
-                        BatchSize::PerIteration,
-                    );
+        // pool is built once per entry and reused across iterations (runtime
+        // creation is ~ms and would otherwise dominate smaller sizes).
+        let tasks_any = tasks.clone();
+        builder = builder.bench(common::elements(
+            tourbillon::bench_with_setup_mut(
+                &common::id("io_async_pure/youpipe_async", size),
+                move || {
+                    let pool = TokioPool::build(num_cpus()).expect("async runtime");
+                    (tasks_any.clone(), pool)
                 },
-            );
-        }
+                |(v, pool): (Vec<(u64, Duration)>, TokioPool)| {
+                    let r = stream(v)
+                        .with_config(PipelineConfig::default().with_io_concurrency(512))
+                        .with_async_pool(pool)
+                        .stage_async(
+                            |(x, dur): (u64, Duration)| async move { async_io(x, dur).await },
+                        )
+                        .run();
+                    bb(r);
+                },
+            ),
+            n,
+        ));
 
         // youpipe sync stream: blocking sleep on the compute pool (N threads).
-        group.bench_with_input(
-            BenchmarkId::new("youpipe_blocking", size),
-            &tasks,
-            |b, tasks| {
-                b.iter_batched(
-                    || warm_clone_tasks(tasks),
-                    |v| {
-                        let r = stream(v)
-                            .stage(|(x, dur): (u64, Duration)| bb(blocking_io(x, dur)))
-                            .run();
-                        bb(r)
-                    },
-                    BatchSize::PerIteration,
-                );
-            },
-        );
+        let tasks_ro = tasks.clone();
+        builder = builder.bench(common::elements(
+            tourbillon::bench_with_setup(
+                &common::id("io_async_pure/youpipe_blocking", size),
+                move || tasks_ro.clone(),
+                |v: &Vec<(u64, Duration)>| {
+                    let r = stream(v.clone())
+                        .stage(|(x, dur): (u64, Duration)| bb(blocking_io(x, dur)))
+                        .run();
+                    bb(r);
+                },
+            ),
+            n,
+        ));
 
         // youpipe sync stream with oversubscribed pool (512 threads). This
         // matches tokio's spawn_blocking pool size, giving a fair comparison
         // for the "blocking IO on sync stages" use case. It demonstrates
         // `with_compute_pool` — the fix for the `youpipe_blocking` gap.
-        {
-            use youpipe::ComputePool;
-            let pool = ComputePool::new(512);
-            group.bench_with_input(
-                BenchmarkId::new("youpipe_blocking_oversub", size),
-                &tasks,
-                |b, tasks| {
-                    b.iter_batched(
-                        || warm_clone_tasks(tasks),
-                        |v| {
-                            let r = stream(v)
-                                .with_compute_pool(pool.clone())
-                                .stage(|(x, dur): (u64, Duration)| bb(blocking_io(x, dur)))
-                                .run();
-                            bb(r)
-                        },
-                        BatchSize::PerIteration,
-                    );
+        let tasks_over = tasks.clone();
+        builder = builder.bench(common::elements(
+            tourbillon::bench_with_setup_mut(
+                &common::id("io_async_pure/youpipe_blocking_oversub", size),
+                move || (tasks_over.clone(), youpipe::ComputePool::new(512)),
+                |(v, pool): (Vec<(u64, Duration)>, youpipe::ComputePool)| {
+                    let r = stream(v)
+                        .with_compute_pool(pool)
+                        .stage(|(x, dur): (u64, Duration)| bb(blocking_io(x, dur)))
+                        .run();
+                    bb(r);
                 },
-            );
-        }
+            ),
+            n,
+        ));
 
         // tokio-native async: spawn one task per item (async sleep). This is
         // the async ceiling — unbounded concurrency with no channel handoff.
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        group.bench_with_input(
-            BenchmarkId::new("tokio_async_native", size),
-            &tasks,
-            |b, tasks| {
-                b.iter(|| {
+        let tasks_ro = Arc::new(tasks.clone());
+        builder = builder.bench(common::elements(
+            tourbillon::bench_with_setup(
+                &common::id("io_async_pure/tokio_async_native", size),
+                || tokio::runtime::Runtime::new().unwrap(),
+                move |rt: &tokio::runtime::Runtime| {
                     rt.block_on(async {
-                        let mut handles = Vec::with_capacity(tasks.len());
-                        for &(x, dur) in tasks {
+                        let mut handles = Vec::with_capacity(tasks_ro.len());
+                        for &(x, dur) in tasks_ro.iter() {
                             handles.push(tokio::spawn(async move { bb(async_io(x, dur).await) }));
                         }
                         for h in handles {
                             bb(h.await.unwrap());
                         }
                     });
-                });
-            },
-        );
+                },
+            ),
+            n,
+        ));
 
         // tokio spawn_blocking: blocking sleep on tokio's blocking pool.
-        group.bench_with_input(
-            BenchmarkId::new("tokio_spawn_blocking", size),
-            &tasks,
-            |b, tasks| {
-                b.iter(|| {
+        let tasks_ro = Arc::new(tasks.clone());
+        builder = builder.bench(common::elements(
+            tourbillon::bench_with_setup(
+                &common::id("io_async_pure/tokio_spawn_blocking", size),
+                || tokio::runtime::Runtime::new().unwrap(),
+                move |rt: &tokio::runtime::Runtime| {
                     rt.block_on(async {
-                        let mut handles = Vec::with_capacity(tasks.len());
-                        for &(x, dur) in tasks {
+                        let mut handles = Vec::with_capacity(tasks_ro.len());
+                        for &(x, dur) in tasks_ro.iter() {
                             handles
                                 .push(tokio::task::spawn_blocking(move || bb(blocking_io(x, dur))));
                         }
@@ -237,94 +210,81 @@ fn bench_pure_io_async(c: &mut Criterion) {
                             bb(h.await.unwrap());
                         }
                     });
-                });
-            },
-        );
+                },
+            ),
+            n,
+        ));
     }
-    group.finish();
-}
 
-// ── Mixed CPU (sync) + IO (async vs blocking) ──
-//
-// Each item is `((value, cpu_iters), io_micros)`: the CPU stage computes
-// `cpu_work(value, cpu_iters)` and threads `io_micros` along; the IO stage then
-// waits `io_micros`.
-
-fn bench_mixed_cpu_io(c: &mut Criterion) {
-    let mut group = c.benchmark_group("io_async_mixed");
-    // Same anchor policy as `io_async_pure`: 200 latency-dominated, 2000
-    // steady-state, the 500 midpoint dropped (interpolates monotonically).
+    // ── Mixed CPU (sync) + IO (async vs blocking) ──
+    //
+    // Each item is `((value, cpu_iters), io_micros)`: the CPU stage computes
+    // `cpu_work(value, cpu_iters)` and threads `io_micros` along; the IO stage
+    // then waits `io_micros`.
     for size in [200_usize, 2000] {
-        let items: Vec<((u64, u32), Duration)> = skewed_cpu(size)
+        let n = size as u64;
+        let items: Vec<MixedItem> = skewed_cpu(size)
             .into_iter()
             .zip(skewed_io(size).into_iter().map(|(_, d)| d))
             .collect();
-        group.throughput(Throughput::Elements(size as u64));
 
         // youpipe run_mixed_async: sync CPU on compute pool → async IO on the
         // async runtime (overlapping stages).
-        {
-            let pool = TokioPool::build(num_cpus()).expect("async runtime");
-            let pool_handle = pool.handle().clone();
-            group.bench_with_input(
-                BenchmarkId::new("youpipe_mixed_async", size),
-                &items,
-                |b, items| {
-                    b.iter_batched(
-                        || warm_clone_mixed(items),
-                        |v| {
-                            let r = stream(v)
-                                .with_config(PipelineConfig::default().with_io_concurrency(512))
-                                .with_async_pool(TokioPool::new(pool_handle.clone()))
-                                .stage(|((x, iters), dur): ((u64, u32), Duration)| {
-                                    (bb(cpu_work(x, iters)), dur)
-                                })
-                                .stage_async(|(val, dur): (u64, Duration)| async move {
-                                    async_io(val, dur).await
-                                })
-                                .run();
-                            bb(r)
-                        },
-                        BatchSize::PerIteration,
-                    );
+        let items_any = items.clone();
+        builder = builder.bench(common::elements(
+            tourbillon::bench_with_setup_mut(
+                &common::id("io_async_mixed/youpipe_mixed_async", size),
+                move || {
+                    let pool = TokioPool::build(num_cpus()).expect("async runtime");
+                    (items_any.clone(), pool)
                 },
-            );
-        }
+                |(v, pool): (Vec<MixedItem>, TokioPool)| {
+                    let r = stream(v)
+                        .with_config(PipelineConfig::default().with_io_concurrency(512))
+                        .with_async_pool(pool)
+                        .stage(|((x, iters), dur): ((u64, u32), Duration)| {
+                            (bb(cpu_work(x, iters)), dur)
+                        })
+                        .stage_async(|(val, dur): (u64, Duration)| async move {
+                            async_io(val, dur).await
+                        })
+                        .run();
+                    bb(r);
+                },
+            ),
+            n,
+        ));
 
         // youpipe run_multi_stage: both stages blocking on the compute pool
         // (the previous all-sync baseline).
-        {
-            group.bench_with_input(
-                BenchmarkId::new("youpipe_mixed_blocking", size),
-                &items,
-                |b, items| {
-                    b.iter_batched(
-                        || warm_clone_mixed(items),
-                        |v| {
-                            let r = stream(v)
-                                .stage(|((x, iters), dur): ((u64, u32), Duration)| {
-                                    (bb(cpu_work(x, iters)), dur)
-                                })
-                                .stage(|(val, dur): (u64, Duration)| bb(blocking_io(val, dur)))
-                                .run();
-                            bb(r)
-                        },
-                        BatchSize::PerIteration,
-                    );
+        let items_ro = items.clone();
+        builder = builder.bench(common::elements(
+            tourbillon::bench_with_setup(
+                &common::id("io_async_mixed/youpipe_mixed_blocking", size),
+                move || items_ro.clone(),
+                |v: &Vec<MixedItem>| {
+                    let r = stream(v.clone())
+                        .stage(|((x, iters), dur): ((u64, u32), Duration)| {
+                            (bb(cpu_work(x, iters)), dur)
+                        })
+                        .stage(|(val, dur): (u64, Duration)| bb(blocking_io(val, dur)))
+                        .run();
+                    bb(r);
                 },
-            );
-        }
+            ),
+            n,
+        ));
 
         // tokio mixed: spawn_blocking for both CPU and blocking-IO stages.
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        group.bench_with_input(
-            BenchmarkId::new("tokio_mixed_blocking", size),
-            &items,
-            |b, items| {
-                b.iter(|| {
+        let items_ro = Arc::new(items.clone());
+        builder = builder.bench(common::elements(
+            tourbillon::bench_with_setup(
+                &common::id("io_async_mixed/tokio_mixed_blocking", size),
+                || tokio::runtime::Runtime::new().unwrap(),
+                move |rt: &tokio::runtime::Runtime| {
                     rt.block_on(async {
-                        let mut cpu_handles = Vec::with_capacity(items.len());
-                        for &((x, iters), dur) in items {
+                        let mut cpu_handles = Vec::with_capacity(items_ro.len());
+                        for &((x, iters), dur) in items_ro.iter() {
                             cpu_handles.push(tokio::task::spawn_blocking(move || {
                                 (bb(cpu_work(x, iters)), dur)
                             }));
@@ -343,16 +303,11 @@ fn bench_mixed_cpu_io(c: &mut Criterion) {
                             bb(h.await.unwrap());
                         }
                     });
-                });
-            },
-        );
+                },
+            ),
+            n,
+        ));
     }
-    group.finish();
-}
 
-criterion_group! {
-    name = benches;
-    config = common::criterion();
-    targets = bench_pure_io_async, bench_mixed_cpu_io
+    tourbillon::main_with(builder);
 }
-criterion_main!(benches);

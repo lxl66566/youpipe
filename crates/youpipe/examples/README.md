@@ -160,7 +160,7 @@ conservation — the sink observes every item on both branches.
 The examples are didactic — they print timing comparisons but use small inputs
 and run once. For rigorous, repeatable measurements see:
 
-- `../benches/` — criterion micro-benchmarks integrated into the workspace.
+- `../benches/` — tourbillon micro-benchmarks integrated into the workspace.
 
   | Bench | What it measures |
   |---|---|
@@ -180,7 +180,7 @@ and run once. For rigorous, repeatable measurements see:
 
   | Target | What it does |
   |---|---|
-  | `--bench perf_events` | criterion driven by Linux hardware perf counters (instr/cycles/cache-misses instead of wall time) |
+  | `--bench perf_events` | criterion driven by Linux hardware perf counters (instr/cycles/cache-misses instead of wall time); this lab target stays on criterion |
   | `--bin file-encrypt` | Real-disk mixed CPU/IO: read skewed-size files, zstd+AES-256-GCM, write back — youpipe vs rayon vs tokio |
   | `--bin hotpath-profile --features hotpath` | Drives every `#[hotpath::measure]` probe under a `HotpathGuard`; per-function timing/percentiles without `perf` |
 

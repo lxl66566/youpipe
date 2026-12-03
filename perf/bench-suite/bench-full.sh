@@ -2,7 +2,7 @@
 # One-shot full-suite timed-bench runner at the QUICK sampling budget.
 #
 # Scope: every timed bench in the repo, run serially — the 12 youpipe
-# criterion binaries, the vendored forks' criterion benches
+# tourbillon binaries, the vendored forks' criterion benches
 # (youpipe-concurrent-queue, youpipe-st3), the unix-only `horizontal`
 # cross-library comparison and the deterministic gungraun instruction-count
 # benches (valgrind). NOT in scope: miri/loom verification (perf/verify/)
@@ -11,24 +11,34 @@
 # this fleet anyway.
 #
 # Budget tiers (docs/src/dev/benchmarks/README.md "Suite budget"):
-#   * verdict  20 samples / 1 s warm-up / 2 s measure — default in
-#              benches/common/mod.rs, driven by bench_ab.sh for release-gate
-#              A/B decisions (~3.5 s per id, ~16 min per criterion pass).
-#   * quick    10 samples / 0.5 s warm-up / 1 s measure — THIS script.
-#              ~1.5 s fixed criterion window per id; full pass measured
+#   * verdict  adaptive sampling at the tourbillon default ±2 % CI (or
+#              `--precision 1` for a publish-grade read); the sample floor
+#              stays at the harness default (16); same-workload variant
+#              verdicts are the in-process A/B pairs.
+#   * quick    `--precision 5 --min-samples 8 --max-time 2s` — THIS script.
+#              `channel_bench` additionally runs under `taskset -c 1,2`: its
+#              two-thread shape swings 2-9x on a wide CPU set from thread
+#              placement, and two dedicated CPUs remove the mode.
+#              Adaptive windows; the fork crates keep their criterion
+#              10 / 0.5 s / 1 s budget. Full pass measured
 #              2026-11-04 (Windows dev box, background load): 277 youpipe
 #              ids ~8.9 min + 68 fork ids ~2.1 min ≈ 11 min of timing
 #              wall, plus a cold build measured in minutes. The same-day
 #              default-grid trim (277 -> 246 ids, testing.md "Bench grid
 #              trim") brings the youpipe pass to ~8 min, ~10 min total.
+#              --min-samples 8 halves the harness floor: quick reads are
+#              smoke-grade, and the verdict flows keep the default floor.
+#              Pair verdicts never gate this pass (--no-fail-on-regressed):
+#              at the quick budget they are print-only, a panic still fails.
 #
-# Fork benches carry no env knobs (their sources must stay diffable
-# against the upstream forks), so the same budget is forced through
+# The fork benches carry no env knobs (their sources must stay diffable
+# against the upstream forks), so their budget is forced through
 # criterion CLI flags: --sample-size 10 --warm-up-time 0.5
-# --measurement-time 1. NOTE: both criterion versions in play (0.8 for
-# youpipe/youpipe-concurrent-queue, 0.5 for youpipe-st3) parse the
-# duration flags as plain f64 SECONDS — "500ms" is a clap parse error
-# (verified against both crates' arg definitions).
+# --measurement-time 1. The youpipe tourbillon budget is CLI-only too
+# (`--precision`, `--min-samples`, `--max-time`). NOTE: both criterion
+# versions in play (0.8 for youpipe/youpipe-concurrent-queue, 0.5 for
+# youpipe-st3) parse the duration flags as plain f64 SECONDS — "500ms" is a
+# clap parse error (verified against both crates' arg definitions).
 #
 # Lock protocol (co-runner etiquette, shared with bench_ab.sh): build
 # segments hold /tmp/youpipe-locks/cargo.lock, timed segments hold
@@ -52,17 +62,19 @@
 # Options:
 #   --stage LIST  comma-separated subset of build,youpipe,forks,horizontal,
 #                 gungraun (repeatable, default all five in that order)
-#   --bench NAME  restrict the youpipe criterion pass to these targets
+#   --bench NAME  restrict the youpipe tourbillon pass to these targets
 #                 (repeatable, default all 12)
 #   --rounds N    horizontal rounds (default 3; the bench's own default
 #                 is 5 — the quick tier trims it)
 #   -h, --help    this text
 #
-# Environment: BENCH_SAMPLE_SIZE / BENCH_WARMUP_MS / BENCH_MEASUREMENT_MS
-# override the quick defaults (10/500/1000) for the youpipe criterion
-# pass; LOCK_WAIT_SECS caps lock acquisition (default 7200). Quick-tier
-# criterion data must not feed later verdict baselines, so CRITERION_HOME
-# defaults to target/criterion-quick (export it beforehand to override).
+# Environment: BENCH_PRECISION / BENCH_MIN_SAMPLES / BENCH_MAX_TIME override
+# the quick tourbillon defaults (5 / 8 / 2s) for the youpipe pass;
+# CHANNEL_CPUS overrides the `channel_bench` pin (default 1,2);
+# LOCK_WAIT_SECS caps lock acquisition (default 7200). Quick-tier data must
+# not feed later verdicts, so the tourbillon history is shared by fingerprint (a
+# `--no-resume` run is what re-measures) and CRITERION_HOME defaults to
+# target/criterion-quick for the fork criterion pass.
 set -euo pipefail
 
 REPO_ROOT=$(git rev-parse --show-toplevel)
@@ -72,9 +84,14 @@ START=$SECONDS
 usage() { sed -n '2,/^set -euo/p' "$0" | sed 's/^# \{0,1\}//' | head -n -1; exit "${1:-0}"; }
 
 # ── knobs ──────────────────────────────────────────────────────────────
-SAMPLES=${BENCH_SAMPLE_SIZE:-10}
-WARMUP_MS=${BENCH_WARMUP_MS:-500}
-MEASURE_MS=${BENCH_MEASUREMENT_MS:-1000}
+PRECISION=${BENCH_PRECISION:-5}
+MIN_SAMPLES=${BENCH_MIN_SAMPLES:-8}
+MAX_TIME=${BENCH_MAX_TIME:-2s}
+CHANNEL_CPUS=${CHANNEL_CPUS:-1,2}
+# Fork criterion pass keeps its fixed quick budget.
+SAMPLES=10
+WARMUP_MS=500
+MEASURE_MS=1000
 HROUNDS=3
 LOCK_WAIT_SECS=${LOCK_WAIT_SECS:-7200}
 # criterion 0.5/0.8 duration flags take f64 SECONDS (see header note)
@@ -83,7 +100,7 @@ MEASURE_S=$(awk "BEGIN{printf \"%.4g\", $MEASURE_MS/1000}")
 QUICK_HOME=${CRITERION_HOME:-$PWD/target/criterion-quick}
 mkdir -p "$QUICK_HOME"
 
-# Master list = every youpipe criterion bench target (manifest order is
+# Master list = every youpipe tourbillon bench target (manifest order is
 # irrelevant; heavy binaries first so a fresh break surfaces early).
 # `horizontal` is NOT here: it is not criterion-driven and unix-only, it
 # has its own stage. Keep in sync with crates/youpipe/Cargo.toml [[bench]].
@@ -208,16 +225,30 @@ if stage_selected build; then
     ensure_built -p youpipe-st3 --bench benchmark --bench micro
 fi
 
-# ── stage: youpipe criterion binaries (budget via env, see common/mod.rs)
+# ── stage: youpipe tourbillon binaries (budget via CLI, see common/mod.rs)
 if stage_selected youpipe; then
-    echo "==> stage youpipe (samples=$SAMPLES warmup=${WARMUP_MS}ms measure=${MEASURE_MS}ms)"
+    echo "==> stage youpipe (precision=${PRECISION}% min-samples=$MIN_SAMPLES max-time=$MAX_TIME)"
     ensure_built -p youpipe
     bench_lock
     for b in "${BENCHES[@]}"; do
-        timed "youpipe/$b" \
-            env BENCH_SAMPLE_SIZE="$SAMPLES" BENCH_WARMUP_MS="$WARMUP_MS" \
-                BENCH_MEASUREMENT_MS="$MEASURE_MS" CRITERION_HOME="$QUICK_HOME" \
-            cargo bench -p youpipe --bench "$b" -- --noplot
+        # A fresh draw every pass: quick-tier readings are smoke-grade and
+        # must not be answered from (or written into) a daily-run history
+        # row silently. The listing/JSON stays on the terminal default.
+        # `channel_bench` needs two dedicated CPUs (see the budget header);
+        # everything else inherits the caller's affinity.
+        pin=()
+        if [[ "$b" == channel_bench ]]; then
+            if command -v taskset >/dev/null 2>&1; then
+                pin=(taskset -c "$CHANNEL_CPUS")
+            else
+                echo "warning: taskset not found; channel_bench runs unpinned and stays smoke-grade" >&2
+            fi
+        fi
+        timed "youpipe/$b" "${pin[@]}" \
+            cargo bench -p youpipe --bench "$b" -- \
+                --no-resume --precision "$PRECISION" \
+                --min-samples "$MIN_SAMPLES" --max-time "$MAX_TIME" \
+                --no-fail-on-regressed
     done
     bench_unlock
 fi

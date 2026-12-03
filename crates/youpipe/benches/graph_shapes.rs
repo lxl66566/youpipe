@@ -34,15 +34,12 @@
 //!   while node `a` feeds a pure-sync ring and keeps the fixed share (the scope gate's both arms in
 //!   one shape). `cpu` vs `cheap` pairs the amortized read with the channel-dominated one.
 //!
-//! Same-binary engine selection via `YOUPIPE_GRAPH_VARIANT=graph|stream`
-//! (unset = both), mirroring `sync_fuse`'s knob so recompile layout noise
-//! cannot leak into the A/B:
+//! The strict `chain_*` A/B is one interleaved `ab_pair` in the SAME binary
+//! (graph = candidate, stream = baseline), so recompile layout noise cannot
+//! leak into the verdict; the remaining graph-only anchors are solo rows:
 //!
 //! ```sh
-//! perf/bench-suite/bench_ab.sh -a stream=wt -b graph=wt \
-//!     -E stream=YOUPIPE_GRAPH_VARIANT=stream \
-//!     -E graph=YOUPIPE_GRAPH_VARIANT=graph \
-//!     -B graph_shapes -r 5 'chain_cpu_.*/100000' 'chain_cheap_.*/100000'
+//! cargo bench -p youpipe --bench graph_shapes -- chain_
 //! ```
 
 mod common;
@@ -55,7 +52,7 @@ use std::{
     },
 };
 
-use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use tourbillon::RegistryBuilder;
 use youpipe::{CancellationToken, graph, stream};
 
 /// Per-item CPU cost of each cpu node, aligned with `mixed_load`'s
@@ -72,40 +69,6 @@ fn cpu_work(x: u64) -> u64 {
 
 fn bump(x: u64) -> u64 {
     bb(x.wrapping_add(1))
-}
-
-fn warm_clone(src: &[u64]) -> Vec<u64> {
-    let v: Vec<u64> = src.to_vec();
-    let mut acc = 0u64;
-    for x in &v {
-        acc = acc.wrapping_add(*x);
-    }
-    bb(acc);
-    v
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Side {
-    Graph,
-    Stream,
-}
-
-impl Side {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Graph => "graph",
-            Self::Stream => "stream",
-        }
-    }
-}
-
-/// `YOUPIPE_GRAPH_VARIANT=graph|stream` registers only that side's ids
-/// (unset = both); graph-only anchors below additionally check `Graph`.
-fn want(side: Side) -> bool {
-    match std::env::var("YOUPIPE_GRAPH_VARIANT").as_deref() {
-        Ok(v) => v == side.label(),
-        _ => true,
-    }
 }
 
 /// Sink accumulator: fresh per run, summed after EOF (keeps the graph
@@ -328,142 +291,114 @@ fn run_fanout_async_graph(v: Vec<u64>, cheap: bool) -> u64 {
     total.load(Ordering::Relaxed)
 }
 
-fn bench_graph_shapes(c: &mut Criterion) {
+fn main() {
+    common::init();
     // Never cancelled: `with_cancel` only forces the streaming topology on
     // the stream side, it must not change the work done.
     let cancel = CancellationToken::new();
-
-    let mut group = c.benchmark_group("graph_shapes");
+    let mut builder = RegistryBuilder::new();
     for size in [1_000usize, 100_000] {
-        let data: Vec<u64> = (0..size as u64).collect();
-        group.throughput(Throughput::Elements(size as u64));
+        let n = size as u64;
+        let data = move || (0..n).collect::<Vec<u64>>();
 
         for (tag, cheap) in [("cpu", false), ("cheap", true)] {
-            if want(Side::Graph) {
-                group.bench_with_input(
-                    BenchmarkId::new(format!("chain_{tag}_graph"), size),
-                    &data,
-                    |b, data| {
-                        b.iter_batched(
-                            || warm_clone(data),
-                            |v| bb(run_chain_graph(v, cheap)),
-                            BatchSize::PerIteration,
-                        );
+            let stream_cancel = cancel.clone();
+            // `graph` = graph assembly, `stream` = the identical closure chain
+            // through `stream()`: the only delta is the assembly layer.
+            builder = builder.ab_pair(common::elements(
+                tourbillon::ab_pair_mut(
+                    &common::id(&format!("graph_shapes/chain_{tag}"), size),
+                    data,
+                    move |v: Vec<u64>| {
+                        bb(run_chain_graph(v, cheap));
                     },
-                );
-            }
-            if want(Side::Stream) {
-                group.bench_with_input(
-                    BenchmarkId::new(format!("chain_{tag}_stream"), size),
-                    &data,
-                    |b, data| {
-                        b.iter_batched(
-                            || warm_clone(data),
-                            |v| bb(run_chain_stream(v, &cancel, cheap)),
-                            BatchSize::PerIteration,
-                        );
+                    move |v: Vec<u64>| {
+                        bb(run_chain_stream(v, &stream_cancel, cheap));
                     },
-                );
-            }
+                )
+                .with_arm_names("graph", "stream"),
+                n,
+            ));
         }
 
-        if want(Side::Graph) {
-            group.bench_with_input(
-                BenchmarkId::new("diamond_cpu_graph", size),
-                &data,
-                |b, data| {
-                    b.iter_batched(
-                        || warm_clone(data),
-                        |v| bb(run_diamond_graph(v, false)),
-                        BatchSize::PerIteration,
-                    );
-                },
-            );
-            group.bench_with_input(
-                BenchmarkId::new("diamond_cheap_graph", size),
-                &data,
-                |b, data| {
-                    b.iter_batched(
-                        || warm_clone(data),
-                        |v| bb(run_diamond_graph(v, true)),
-                        BatchSize::PerIteration,
-                    );
-                },
-            );
-            group.bench_with_input(
-                BenchmarkId::new("fanin_cheap_graph", size),
-                &data,
-                |b, data| {
-                    b.iter_batched(
-                        || (warm_clone(data), warm_clone(data)),
-                        |(v1, v2)| bb(run_fanin_graph(v1, v2)),
-                        BatchSize::PerIteration,
-                    );
-                },
-            );
-            #[cfg(feature = "tokio-runtime")]
-            for (tag, cheap) in [("cpu", false), ("cheap", true)] {
-                group.bench_with_input(
-                    BenchmarkId::new(format!("chain_async_{tag}_graph"), size),
-                    &data,
-                    |b, data| {
-                        b.iter_batched(
-                            || warm_clone(data),
-                            |v| bb(run_chain_async_graph(v, cheap)),
-                            BatchSize::PerIteration,
-                        );
+        builder = builder
+            .bench(common::elements(
+                tourbillon::bench_with_setup_mut(
+                    &common::id("graph_shapes/diamond_cpu_graph", size),
+                    data,
+                    |v: Vec<u64>| {
+                        bb(run_diamond_graph(v, false));
                     },
-                );
-            }
-            #[cfg(feature = "tokio-runtime")]
-            for (tag, cheap) in [("cpu", false), ("cheap", true)] {
-                group.bench_with_input(
-                    BenchmarkId::new(format!("fanin_async_{tag}_graph"), size),
-                    &data,
-                    |b, data| {
-                        b.iter_batched(
-                            || (warm_clone(data), warm_clone(data)),
-                            |(v1, v2)| bb(run_fanin_async_graph(v1, v2, cheap)),
-                            BatchSize::PerIteration,
-                        );
+                ),
+                n,
+            ))
+            .bench(common::elements(
+                tourbillon::bench_with_setup_mut(
+                    &common::id("graph_shapes/diamond_cheap_graph", size),
+                    data,
+                    |v: Vec<u64>| {
+                        bb(run_diamond_graph(v, true));
                     },
-                );
-            }
-            #[cfg(feature = "tokio-runtime")]
-            for (tag, cheap) in [("cpu", false), ("cheap", true)] {
-                group.bench_with_input(
-                    BenchmarkId::new(format!("fanout_async_{tag}_graph"), size),
-                    &data,
-                    |b, data| {
-                        b.iter_batched(
-                            || warm_clone(data),
-                            |v| bb(run_fanout_async_graph(v, cheap)),
-                            BatchSize::PerIteration,
-                        );
+                ),
+                n,
+            ))
+            .bench(common::elements(
+                tourbillon::bench_with_setup_mut(
+                    &common::id("graph_shapes/fanin_cheap_graph", size),
+                    move || ((0..n).collect::<Vec<u64>>(), (0..n).collect::<Vec<u64>>()),
+                    |(v1, v2): (Vec<u64>, Vec<u64>)| {
+                        bb(run_fanin_graph(v1, v2));
                     },
-                );
-            }
+                ),
+                n,
+            ));
+
+        #[cfg(feature = "tokio-runtime")]
+        for (tag, cheap) in [("cpu", false), ("cheap", true)] {
+            builder = builder
+                .bench(common::elements(
+                    tourbillon::bench_with_setup_mut(
+                        &common::id(&format!("graph_shapes/chain_async_{tag}_graph"), size),
+                        data,
+                        move |v: Vec<u64>| {
+                            bb(run_chain_async_graph(v, cheap));
+                        },
+                    ),
+                    n,
+                ))
+                .bench(common::elements(
+                    tourbillon::bench_with_setup_mut(
+                        &common::id(&format!("graph_shapes/fanin_async_{tag}_graph"), size),
+                        move || ((0..n).collect::<Vec<u64>>(), (0..n).collect::<Vec<u64>>()),
+                        move |(v1, v2): (Vec<u64>, Vec<u64>)| {
+                            bb(run_fanin_async_graph(v1, v2, cheap));
+                        },
+                    ),
+                    n,
+                ))
+                .bench(common::elements(
+                    tourbillon::bench_with_setup_mut(
+                        &common::id(&format!("graph_shapes/fanout_async_{tag}_graph"), size),
+                        data,
+                        move |v: Vec<u64>| {
+                            bb(run_fanout_async_graph(v, cheap));
+                        },
+                    ),
+                    n,
+                ));
         }
-        if want(Side::Stream) {
-            group.bench_with_input(
-                BenchmarkId::new("diamond_cpu_stream", size),
-                &data,
-                |b, data| {
-                    b.iter_batched(
-                        || warm_clone(data),
-                        |v| bb(run_diamond_stream(v, &cancel, false)),
-                        BatchSize::PerIteration,
-                    );
+
+        let stream_cancel = cancel.clone();
+        builder = builder.bench(common::elements(
+            tourbillon::bench_with_setup_mut(
+                &common::id("graph_shapes/diamond_cpu_stream", size),
+                data,
+                move |v: Vec<u64>| {
+                    bb(run_diamond_stream(v, &stream_cancel, false));
                 },
-            );
-        }
+            ),
+            n,
+        ));
     }
-    group.finish();
+    tourbillon::main_with(builder);
 }
-
-criterion_group! {
-    name = benches;
-    config = common::criterion();
-    targets = bench_graph_shapes
-}
-criterion_main!(benches);
