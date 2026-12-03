@@ -2255,17 +2255,20 @@ fn test_stage_options_io_concurrency_pins_fanout() {
     let r: Vec<usize> = stream(0..n)
         // Global default is 128; the per-stage pin must win.
         .with_io_concurrency(128)
-        .stage_async_with(AsyncStageOptions::new().io_concurrency(3), move |x: usize| {
-            let a = a.clone();
-            let m = m.clone();
-            async move {
-                let cur = a.fetch_add(1, Ordering::SeqCst) + 1;
-                m.fetch_max(cur, Ordering::SeqCst);
-                tokio::time::sleep(Duration::from_millis(5)).await;
-                a.fetch_sub(1, Ordering::SeqCst);
-                x + 1
-            }
-        })
+        .stage_async_with(
+            AsyncStageOptions::new().io_concurrency(3),
+            move |x: usize| {
+                let a = a.clone();
+                let m = m.clone();
+                async move {
+                    let cur = a.fetch_add(1, Ordering::SeqCst) + 1;
+                    m.fetch_max(cur, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    a.fetch_sub(1, Ordering::SeqCst);
+                    x + 1
+                }
+            },
+        )
         .run();
     assert_eq!(r.len(), n);
     let max = max_active.load(Ordering::SeqCst);

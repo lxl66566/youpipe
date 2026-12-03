@@ -371,7 +371,13 @@ fn test_scoped_try_chain_map_filter_map_err() {
         s.pipe(0..table.len())
             .map(|i: usize| table[i] * 2) // borrows `table`
             .filter(|x: &i32| *x % 3 == 0)
-            .try_map(|x: i32| if x < 0 { Err("neg") } else { Ok(x + 1) })
+            .try_map(|x: i32| {
+                if x < 0 {
+                    Err("neg")
+                } else {
+                    Ok(x + 1)
+                }
+            })
             .map_err(|e| e)
             .try_collect()
     });

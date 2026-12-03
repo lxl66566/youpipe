@@ -789,10 +789,9 @@ impl WorkerThread {
                     .registry
                     .sleep
                     .no_work_found(&mut idle, latch, || self.has_injected_job())
+                    && spin.armed()
                 {
-                    if spin.armed() {
-                        spin.note_park(parked);
-                    }
+                    spin.note_park(parked);
                 }
             }
 

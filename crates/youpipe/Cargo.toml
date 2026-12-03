@@ -127,8 +127,15 @@ futures           = "0.3"
 # benches/common/alloc.rs: mallopt for the glibc allocator-policy pin.
 libc              = { workspace = true }
 rayon             = { workspace = true }
-tourbillon        = { workspace = true }
 tokio             = { workspace = true, features = ["io-util", "net", "test-util"] }
+tourbillon        = { workspace = true }
+
+# Installs the git pre-commit hook (cargo fmt) when a default member is built.
+# Needs its own sub-table: dev-dependencies already hold plain keys here.
+[dev-dependencies.cargo-husky]
+version          = "1"
+default-features = false
+features         = ["precommit-hook", "run-cargo-fmt"]
 
 # ── Concurrency-model testing ──
 # Loom is activated by rustflags, never by a cargo feature:
