@@ -1,5 +1,7 @@
 # Streaming Benchmarks
 
+**Default-policy changes after these tables.** Every table recorded before 2026-12-09 was measured on the pre-cap stage division (an unpinned sync/expand stage got its full equal split of the pool at any `n`). The division is input-size aware since then (`min(equal split, ceil(n / 512))`, "Input-size-aware worker division" below), so cells below 16K items no longer reproduce — the 1K tier moved −65…−86 %, 10K −12…−34 %, @100K is cap-inert. The historical numbers stay as recorded. See [README](README.md#default-policy-changes-after-these-tables) for the other changes in that window and their recorded entries.
+
 ## Mixed load: `stream()` vs `tokio::spawn_blocking` (`mixed_load`)
 
 | Size | youpipe stream | spawn_blocking | rayon (CPU-only) |

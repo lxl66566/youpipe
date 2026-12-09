@@ -71,6 +71,8 @@ The comparison covers seven workloads against rayon, tokio, `futures::stream` an
 
 youpipe stays at the front in every workload class. On CPU pipelines it beats rayon across the 1K–100K element range by up to about 5× and stays ahead into the memory-bandwidth-bound 1M–4M range. Realistic three-stage pipelines run up to 25% ahead of hand-written tokio channel code. Pure async IO lands within a few percentage points of futures.
 
+The figures are the 0.10.0 tip (2026-11-16). The streaming scenarios predate the input-size-aware stage division (2026-12-09), which changed every unpinned sync stage's worker count below 16K items, so they are historical readings rather than today's default ([benchmark notes](https://lxl66566.github.io/youpipe/dev/benchmarks.html)).
+
 <p align="center">
   <img src="https://raw.githubusercontent.com/lxl66566/youpipe/main/docs/src/assets/bench-cpu.svg" alt="CPU pipelines: youpipe vs rayon vs hand-written std threads">
 </p>

@@ -1,5 +1,7 @@
 # Attribution and Forensics
 
+**Default-policy changes after these tables.** The rounds below are A/B deltas of the tree they name, not today's absolute numbers: rows at `n` below 16K items predate the input-size-aware stage division (2026-12-09). See [README](README.md#default-policy-changes-after-these-tables); the @100K cells most verdicts rest on are cap-inert.
+
 ## hotpath instrumentation round (2026-09)
 
 With the `hotpath-profile` binary of `crates/youpipe-bench` (p50 percentiles over `HOTPATH_OUTPUT_FORMAT=json` reports; p50 is the noise-robust statistic, and raw call counts from hotpath are approximate under load because its per-thread batch queue drops events):

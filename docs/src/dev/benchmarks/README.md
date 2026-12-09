@@ -4,6 +4,15 @@
 
 Caliber note: comparisons against rayon borrow the input on both sides (`pipe_ref(&data)` vs `par_iter`), the same warm slice, nothing cloned or freed inside the timed region, so no lifecycle-alignment tricks are needed. The engines that must take ownership (`pipe(v)`, `stream(v)`) rebuild the input in the untimed setup and pull it into cache (`warm_clone`): glibc's large `memcpy` uses non-temporal stores that bypass the cache, so a naive `data.clone()` arrives cold-from-RAM and measures allocator and memory latency instead of the framework. The `_owned_cold` variant in the lightweight group documents that one-shot cold cost.
 
+## Default-policy changes after these tables
+
+Every table in this directory is a snapshot of the tree it was measured on. Two defaults changed after most of them were recorded, so do not read their absolute wall clocks as today's default:
+
+- **Input-size-aware stage division (2026-12-09).** An unpinned sync/expand stage now gets `min(equal split of the pool, ceil(n / 512))` workers, so the equal-split topology these tables measured no longer occurs for `n` below `512 × pool threads` (16K at the default 32-core pool): the 1K tier moved −65…−86 %, 10K −12…−34 %, @100K is cap-inert. Tables measured earlier keep their pre-cap numbers; the mechanism and A/B are recorded in [streaming.md](streaming.md) "Input-size-aware worker division" and [dev/streaming.md](../streaming.md) "Default division: one worker per 512 items".
+- **Graph per-run edge ring recycling (2026-12-09).** `YOUPIPE_GRAPH_RING_CACHE` is default-on (`handoff::graph_ring_recycle_enabled`), so a graph run reuses its 3 edge rings (~2 µs/run). Only the assembly-only ids and the @1K graph rows can resolve it; @100K is inert. [graph.md](graph.md) "Per-run graph ring recycling: landed default-on".
+
+The same window also landed changes that no table here is affected by: the unified `YOUPIPE_*` knob grammar (empty = default, malformed = panic; [tuning](../../advanced/tuning.md#knob-grammar)), empty-batch terminals skipping pool resolution ([core-types.md](../core-types.md) "Empty batches — the terminal prologue"), the `perrun_setup` caliber that re-reads the streaming setup table ([streaming.md](streaming.md) "Committed caliber"), and `s.pipe_range` ([sync-fused.md](sync-fused.md) "Scoped twin").
+
 ## Harness
 
 The youpipe bench targets use [tourbillon](https://github.com/lxl66566/tourbillon) 0.4 (`crates/youpipe/benches/common/mod.rs`); the vendored fork crates keep criterion and must stay diffable against their upstreams, and `horizontal` keeps its own rounds/JSON harness for the plot pipeline. `youpipe-bench`'s perf-counter bench keeps criterion because its measurement layer is criterion-specific.

@@ -32,6 +32,8 @@ Throughput, higher is better; bar-chart whiskers span the five interleaved round
 
 Baseline note: this rerun sits on the glibc allocator pin (`960ef90`, `M_TRIM_THRESHOLD=-1`, `M_MMAP_THRESHOLD=32 MiB`, applied at every bench entry since). The pin routes the rayon/std-threads buffers up to ~30 MiB (1M–4M elements) off their historical dynamic-mmap path onto the sbrk heap, so their large-size cells read systematically slower than the 2026-11-06 table (rayon @1M–4M +26…+38 %, std threads @4M +15 %) while youpipe's own cells are flat — cross-library comparisons within this table are same-policy and fair, but cells are not comparable against the pre-pin session. The committed `results.json` and charts are this baseline now.
 
+**Default-policy changes after these tables.** The 2026-11-16 tree predates the input-size-aware stage division (2026-12-09, [streaming.md](streaming.md) "Input-size-aware worker division"): the streaming scenarios with a sync stage — `mixed_cpu_io`, `real_doc`, `real_web`, every `n` ≤ 4K — granted each unpinned sync stage its equal split of the pool (31 workers), while today's default grants `ceil(n / 512)` (1–8). Those rows and the SVG charts rendered from `perf/horizontal/results.json` are therefore not today's default; the pure-async rows (`io_async`) have no stage division and the `io_blocking` rows run the fused pass-through, so both are unaffected. The numbers stay as recorded; see [README](README.md#default-policy-changes-after-these-tables).
+
 | Scenario | n | Best | Runner-up | Rest |
 | --- | --- | --- | --- | --- |
 | cpu_balanced | 1K | youpipe 0.009 | rayon 0.036 | std threads 0.577 |

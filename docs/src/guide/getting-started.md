@@ -40,6 +40,7 @@ Pick whichever reads better at the call site.
 | --- | --- |
 | Pure CPU map/filter | `pipe(items)` |
 | Read-only transform over an existing slice | `pipe_ref(&slice)` |
+| Range input, no input buffer to materialize | `pipe_range(0..n)` |
 | Closures borrowing stack-local data | `scope(\|s\| s.pipe(items)...)` |
 | Side effects only, no output `Vec` | `pipe(items).for_each(..)` |
 | Aggregate without an output `Vec` | `pipe(items).map(..).sum()` |

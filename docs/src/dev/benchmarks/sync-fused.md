@@ -222,7 +222,9 @@ Verdict (2026-10, single-session interleaved runs of the `fanout=4/cost=cheap` p
 
 ## Adjacent-sync fusion (`sync_fuse`, 2026-09-29)
 
-Evidence bench for the falsified "fuse adjacent sync stages in streaming topology" idea (verdict + probe data in [dead-ends.md](../dead-ends.md)). Same-binary knob A/B (`YOUPIPE_SYNC_FUSE_VARIANT=split|merged`, 5 per-id isolated interleaved rounds, median): `split` runs the sync stages as separate worker populations, `merged` hand-composes them into one closure, with identical async/fence/cancel tails on both sides.
+Evidence bench for the falsified "fuse adjacent sync stages in streaming topology" idea (verdict + probe data in [dead-ends.md](../dead-ends.md)). Same-binary A/B: `split` and `merged` are registered as one interleaved `ab_pair` in a single binary (`crates/youpipe/benches/sync_fuse.rs`), 5 per-id rounds, median; `split` runs the sync stages as separate worker populations, `merged` hand-composes them into one closure, with identical async/fence/cancel tails on both sides.
+
+**Default-policy changes after these tables.** The @1K rows were recorded 2026-09-29, before the input-size-aware stage division (2026-12-09): each unpinned sync stage ran its equal split of the pool (the default budget of 31 workers divided over the chain, `split` as separate populations), while today's default grants each of them `ceil(n / 512)` workers. The @1K cells no longer reproduce and the split/merged lean is unmeasured under the cap; @100K is cap-inert. The historical numbers stay as recorded; see [README](README.md#default-policy-changes-after-these-tables) and [streaming.md](streaming.md) "Input-size-aware worker division".
 
 | shape              | split @1K | merged @1K | split @100K | merged @100K |
 | ------------------ | --------- | ---------- | ----------- | ----------- |

@@ -1,5 +1,7 @@
 # Graph Engine Benchmarks
 
+**Default-policy changes after these tables.** Rows recorded before 2026-12-09 were measured with fresh per-run edge rings; `YOUPIPE_GRAPH_RING_CACHE` is default-on since then (~2 µs/run of reuse, "Per-run graph ring recycling: landed default-on" below). Only the assembly-only ids and the @1K rows resolve that mass (−1…−4 %), @100K is inert. The streaming arms below 16K items also predate the input-size-aware stage division recorded in [streaming.md](streaming.md) "Input-size-aware worker division". The historical numbers stay as recorded; see [README](README.md#default-policy-changes-after-these-tables).
+
 ## Graph-engine DAG shapes (`graph_shapes`, 2026-10-22)
 
 First A/B of the `graph()` engine against its closest sibling, the streaming engine, plus DAG-only shape anchors. Same-binary interleaved A/B (`chain_*` rows run both engines in one binary), 5 per-id isolated interleaved rounds on the 32-core Linux box (spread < 8 % across rounds; the same shapes on the Windows dev box drifted ±30 % and even showed a phantom 2.5× chain gap that vanished on Linux, so the drift, not the engine, was responsible).
