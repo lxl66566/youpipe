@@ -718,6 +718,7 @@ where
 /// Streaming callers reach this only after the pass-through eligibility
 /// guards passed (pure `SyncStage` chain, no cancellation, no per-stage
 /// pins), so the `Vec`-in/`Vec`-out contract here is the whole story.
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(super) fn fused_pass_collect<T, R, OP>(
     items: Vec<T>,
     op: &OP,
@@ -746,6 +747,7 @@ where
 /// Streaming callers reach this only after the pass-through eligibility
 /// guards passed (pure `SyncStage` chain, no cancellation, no per-stage
 /// pins), same contract as [`fused_pass_collect`].
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(super) fn fused_pass_reduce<T, R, OP>(
     items: Vec<T>,
     op: &OP,
@@ -1646,6 +1648,7 @@ fn write_filter_rec_gen<S>(
         meta[0] = WtcLeafMeta {
             start,
             kept: g.written,
+            dst: 0,
         };
         // Success: disarm the cleanup Drop.
         std::mem::forget(g);
@@ -1696,7 +1699,14 @@ where
     debug_assert!(n > 0);
     let leaves = split_leaf_count(n, depth);
     let output = Slots::uninit(n);
-    let mut meta = vec![WtcLeafMeta { start: 0, kept: 0 }; leaves];
+    let mut meta = vec![
+        WtcLeafMeta {
+            start: 0,
+            kept: 0,
+            dst: 0,
+        };
+        leaves
+    ];
 
     let result = unwind::halt_unwinding(|| {
         write_filter_rec_gen(pool, range.start, stages, 0, n, depth, &output, &mut meta);
@@ -1712,13 +1722,13 @@ where
         unwind::resume_unwinding(p);
     }
 
-    wtc_compact(pool, output, &meta, depth)
+    wtc_compact(pool, output, &mut meta, depth)
 }
 
 /// Drive the filter-chain collect over a generated range — the generation
 /// twin of [`fused_filter_collect`]: same mode resolution (owned subset:
 /// merge default, `Wtc` via knob/builder, `Ctp` degrades — see
-/// [`resolve_owned_filter_collect_variant`]), no input buffer.
+/// [`resolve_single_pass_filter_collect_variant`]), no input buffer.
 ///
 /// # Panics
 ///
@@ -1738,11 +1748,13 @@ where
 {
     let n = range.len();
     debug_assert!(n > 0);
-    match resolve_owned_filter_collect_variant(mode) {
-        OwnedFilterCollectVariant::Merge => {
+    match resolve_single_pass_filter_collect_variant(mode) {
+        SinglePassFilterCollectVariant::Merge => {
             par_filter_gen_rec(pool, range.start, 0, n, stages, splits)
         },
-        OwnedFilterCollectVariant::Wtc => fused_filter_gen_collect_wtc(pool, range, stages, splits),
+        SinglePassFilterCollectVariant::Wtc => {
+            fused_filter_gen_collect_wtc(pool, range, stages, splits)
+        },
     }
 }
 
@@ -3771,7 +3783,7 @@ where
 /// old `Vec::split_off` tree used (see the section comment for why filter
 /// chains do not take the hybrid dispatcher). `mode` resolves to the merge
 /// tree (default) or the owned write-then-compact core
-/// (`resolve_owned_filter_collect_variant`).
+/// (`resolve_single_pass_filter_collect_variant`).
 ///
 /// A/B of the merge tree vs the old `Vec::split_off` tree (5 interleaved
 /// rounds, 32-core, `sync_filter/youpipe_filter_map_owned`): 100 k −6…−9 % (stable — every
@@ -3798,8 +3810,8 @@ where
 {
     let n = items.len();
     debug_assert!(n > 0);
-    match resolve_owned_filter_collect_variant(mode) {
-        OwnedFilterCollectVariant::Merge => {
+    match resolve_single_pass_filter_collect_variant(mode) {
+        SinglePassFilterCollectVariant::Merge => {
             let input = Slots::from_vec(items);
             let out = par_filter_rec(pool, &input, 0, n, stages, splits);
             // Input fully consumed (every slot read → uninit): freeing just
@@ -3807,7 +3819,7 @@ where
             drop(input);
             out
         },
-        OwnedFilterCollectVariant::Wtc => {
+        SinglePassFilterCollectVariant::Wtc => {
             fused_filter_collect_owned_wtc(pool, items, stages, splits)
         },
     }
@@ -3920,7 +3932,7 @@ where
 /// counterpart of [`fused_filter_collect`] for `MAY_FILTER` `try_collect`
 /// chains, which cannot use the index-based fast path (output cardinality is
 /// unknown up front). `mode` resolves to the merge tree (default) or the
-/// owned write-then-compact core (`resolve_owned_filter_collect_variant`).
+/// owned write-then-compact core (`resolve_single_pass_filter_collect_variant`).
 ///
 /// The merge tree replaced the old `Vec::split_off` tree (one allocation +
 /// input-half memcpy per internal node); same shape as
@@ -3943,8 +3955,8 @@ where
 {
     let n = items.len();
     debug_assert!(n > 0);
-    match resolve_owned_filter_collect_variant(mode) {
-        OwnedFilterCollectVariant::Merge => {
+    match resolve_single_pass_filter_collect_variant(mode) {
+        SinglePassFilterCollectVariant::Merge => {
             let input = Slots::from_vec(items);
             let out = par_filter_try_rec(pool, &input, 0, n, stages, splits);
             // Input fully consumed on both arms (success: every slot read →
@@ -3953,7 +3965,7 @@ where
             drop(input);
             out
         },
-        OwnedFilterCollectVariant::Wtc => {
+        SinglePassFilterCollectVariant::Wtc => {
             fused_try_filter_collect_owned_wtc(pool, items, stages, splits)
         },
     }
@@ -4922,6 +4934,17 @@ pub struct RangePipe<S = Identity, O = usize> {
 
 impl<S, O> RangePipe<S, O> {
     exec_setters! {}
+
+    /// Set the filter collect implementation for this chain — see
+    /// [`FilterCollectMode`]. Owned filter collects default to the merge
+    /// tree; `Ctp` degrades to it (a count pass cannot re-run consumed
+    /// items), `Wtc` selects the single-pass write-then-compact core.
+    /// Output is identical across variants.
+    #[must_use]
+    pub fn with_filter_collect(mut self, mode: FilterCollectMode) -> Self {
+        self.exec.config.filter_collect = mode;
+        self
+    }
 }
 
 impl<S, O> RangePipe<S, O>
@@ -5731,29 +5754,36 @@ fn resolve_filter_collect_variant(mode: FilterCollectMode, n: usize) -> FilterCo
     }
 }
 
-/// Which implementation OWNED filter collects use (`pipe(..).filter(..)`
-/// `.collect()` and the `try_collect` twin) — the owned subset of
-/// [`FilterCollectVariant`]: ctp needs a second chain pass over items that
-/// were consumed by value on the first, so it does not exist here.
+/// Which implementation the single-pass-constrained filter collects use —
+/// owned `pipe(..).filter(..).collect()` and its `try_collect` twin, the
+/// generated-index twin, and the borrowed fallible collect. The subset of
+/// [`FilterCollectVariant`] they can run: ctp needs a second chain pass over
+/// items that the first consumed by value (owned) or that may fail again
+/// (fallible), so it does not exist here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum OwnedFilterCollectVariant {
+enum SinglePassFilterCollectVariant {
     Merge,
     Wtc,
 }
 
-/// Owned counterpart of [`resolve_filter_collect_variant`]: same
-/// explicit-mode > env-knob > Auto order, but `Ctp` (explicit or knob)
-/// degrades to the merge tree, and `Auto` keeps the merge tree — owned wtc
-/// is a 1K-only win that regresses at ≥ 100K (todo #42 verdict, see the
-/// wtc section comment), so no length gate applies.
-fn resolve_owned_filter_collect_variant(mode: FilterCollectMode) -> OwnedFilterCollectVariant {
+/// [`resolve_filter_collect_variant`]'s counterpart for the contexts that
+/// cannot run ctp: same explicit-mode > env-knob order, `Ctp` (explicit or
+/// knob) degrades to the merge tree, and `Auto` keeps the merge tree — no
+/// length gate applies. Owned wtc is a 1K-only win that regresses at ≥100K
+/// (todo #42 verdict, see the wtc section comment), and the borrowed fallible
+/// wtc reads a tie at 100K / +10.6% at 10K against that path's merge tree
+/// (`try_collect/youpipe_try_filter`, same-binary knob A/B on the new core),
+/// so wtc is opt-in everywhere ctp is unavailable.
+fn resolve_single_pass_filter_collect_variant(
+    mode: FilterCollectMode,
+) -> SinglePassFilterCollectVariant {
     match mode {
-        // ctp degrades: a count pass cannot re-run an owned chain.
-        FilterCollectMode::Merge | FilterCollectMode::Ctp => OwnedFilterCollectVariant::Merge,
-        FilterCollectMode::Wtc => OwnedFilterCollectVariant::Wtc,
+        // ctp degrades: a count pass cannot re-run the chain.
+        FilterCollectMode::Merge | FilterCollectMode::Ctp => SinglePassFilterCollectVariant::Merge,
+        FilterCollectMode::Wtc => SinglePassFilterCollectVariant::Wtc,
         FilterCollectMode::Auto => match env_filter_collect_override() {
-            Some(FilterCollectVariant::Wtc) => OwnedFilterCollectVariant::Wtc,
-            _ => OwnedFilterCollectVariant::Merge,
+            Some(FilterCollectVariant::Wtc) => SinglePassFilterCollectVariant::Wtc,
+            _ => SinglePassFilterCollectVariant::Merge,
         },
     }
 }
@@ -6098,7 +6128,7 @@ where
 // stores its meta, completed siblings' survivors drop in the walk. ctp
 // stays impossible for owned inputs (a count pass cannot re-run consumed
 // items). Owned default: merge tree; wtc is opt-in via the knob /
-// `with_filter_collect` (`resolve_owned_filter_collect_variant`). Verdict
+// `with_filter_collect` (`resolve_single_pass_filter_collect_variant`). Verdict
 // (same-binary env-knob A/B, 5 interleaved per-id rounds, todo #42): the
 // owned grid INVERTS the by-ref one — 1K −13.8 % (25/25), 10K try −13 %
 // (drift-covered), but 100K +6.2 % (0/25) / +9.4 % where by-ref wtc wins
@@ -6107,7 +6137,8 @@ where
 // docs/src/dev/benchmarks/sync-fused.md "Owned port").
 
 /// Per-leaf record for the compaction sweep: where the leaf's input range
-/// starts and how many survivors it wrote at the low end of that range.
+/// starts, how many survivors it wrote at the low end of that range, and
+/// (filled by [`wtc_compact`]'s prefix-sum pass) their final offset.
 /// Each slot is written by exactly one leaf — the `split_at_mut` threading
 /// makes the disjoint ownership a compile-time property — and read by the
 /// driver only after the join tree completed, so plain non-atomic fields
@@ -6116,6 +6147,8 @@ where
 struct WtcLeafMeta {
     start: usize,
     kept: usize,
+    /// Final output offset, filled by [`wtc_compact`]'s prefix-sum pass.
+    dst: usize,
 }
 
 /// Leaf guard: drops this leaf's written survivor prefix on unwind. The
@@ -6182,6 +6215,7 @@ fn write_filter_rec<'i, S, E>(
         meta[0] = WtcLeafMeta {
             start,
             kept: g.written,
+            dst: 0,
         };
         // Success: disarm the cleanup Drop.
         std::mem::forget(g);
@@ -6216,6 +6250,99 @@ fn write_filter_rec<'i, S, E>(
             );
         },
     );
+}
+
+/// Borrowed fallible twin of [`write_filter_rec`]: the same single-pass
+/// leaf-contiguous walk, short-circuiting on the first `Err`. An `Err` leaf
+/// unwinds through [`WtcLeafGuard`] (which drops its written survivors) and
+/// never stores its meta, so the driver's walk drops exactly the completed
+/// leaves' survivors; the borrowed input needs no cleanup.
+fn write_filter_try_rec<'i, S, E>(
+    pool: &ComputePool,
+    input: &'i [E],
+    stages: &S,
+    start: usize,
+    end: usize,
+    splits_left: usize,
+    output: &Slots<S::Output>,
+    meta: &mut [WtcLeafMeta],
+) -> Result<(), S::Error>
+where
+    S: FusedTryStage<&'i E> + Sync,
+    E: Sync,
+    S::Output: Send,
+    S::Error: Send,
+{
+    if splits_left == 0 || end - start <= 1 {
+        // SAFETY: this leaf owns the disjoint output range `[start, end)`
+        // exclusively; the slots are uninit.
+        let out_ptr = unsafe { output.as_mut_slice(start, end) }.as_mut_ptr();
+        let mut g = WtcLeafGuard {
+            out_ptr,
+            written: 0,
+        };
+        for item in &input[start..end] {
+            match stages.try_apply(item) {
+                Ok(Some(o)) => {
+                    // SAFETY: `written` counts survivors among the items
+                    // scanned so far, so the store stays inside this leaf's
+                    // slice; slot `written` is uninit.
+                    unsafe { ptr::write(g.out_ptr.add(g.written), o) };
+                    g.written += 1;
+                },
+                Ok(None) => {},
+                Err(e) => {
+                    // The guard's `Drop` runs the same cleanup as unwinding
+                    // (drops the written prefix, never reaches the meta
+                    // store), so the driver's walk skips this leaf.
+                    return Err(e);
+                },
+            }
+        }
+        meta[0] = WtcLeafMeta {
+            start,
+            kept: g.written,
+            dst: 0,
+        };
+        // Success: disarm the cleanup Drop.
+        std::mem::forget(g);
+        return Ok(());
+    }
+    let mid = start + (end - start) / 2;
+    let left_leaves = split_leaf_count(mid - start, splits_left - 1);
+    let (lmeta, rmeta) = meta.split_at_mut(left_leaves);
+    let (l, r) = pool.join(
+        || {
+            write_filter_try_rec(
+                pool,
+                input,
+                stages,
+                start,
+                mid,
+                splits_left - 1,
+                output,
+                lmeta,
+            )
+        },
+        || {
+            write_filter_try_rec(
+                pool,
+                input,
+                stages,
+                mid,
+                end,
+                splits_left - 1,
+                output,
+                rmeta,
+            )
+        },
+    );
+    match (l, r) {
+        (Ok(()), Ok(())) => Ok(()),
+        // `join` waits out both halves, so the failing leaf already cleaned
+        // itself and completed leaves' survivors are the driver walk's job.
+        (Err(e), _) | (_, Err(e)) => Err(e),
+    }
 }
 
 /// Owned wtc leaf guard: drops the leaf's written survivor prefix AND its
@@ -6321,6 +6448,7 @@ fn write_filter_rec_owned<T, S>(
         meta[0] = WtcLeafMeta {
             start,
             kept: g.written,
+            dst: 0,
         };
         // Success: disarm the cleanup Drop.
         std::mem::forget(g);
@@ -6422,6 +6550,7 @@ where
         meta[0] = WtcLeafMeta {
             start,
             kept: g.written,
+            dst: 0,
         };
         // Success: disarm the cleanup Drop.
         std::mem::forget(g);
@@ -6473,19 +6602,9 @@ where
 /// tree) — break-even sits near a few hundred KB.
 const WTC_PARALLEL_COMPACT_MIN_BYTES: usize = 256 << 10;
 
-/// One leaf's compaction assignment: move `len` survivors from the leaf's
-/// write position `src` down to its final position `dst` (`dst <= src`
-/// always — offsets trail input positions by the filtered-out count).
-#[derive(Clone, Copy)]
-struct WtcSeg {
-    src: usize,
-    dst: usize,
-    len: usize,
-}
-
 /// Parallel block-copy wave of the compaction (large payloads): each leaf
-/// copies its batch of [`WtcSeg`]s from the stage pass's n-slot `src_buffer`
-/// into the separate exactly-sized `dst_buffer`. Distinct allocations make
+/// moves its survivors from the stage pass's n-slot `src_buffer` into the
+/// separate exactly-sized `dst_buffer`. Distinct allocations make
 /// the segment copies unconditionally interleaving-safe (an in-place
 /// downward sweep is not — see the section comment); the copies cannot
 /// panic, so no cleanup exists.
@@ -6493,7 +6612,7 @@ fn compact_filter_rec<R>(
     pool: &ComputePool,
     src_buffer: &Slots<R>,
     dst_buffer: &Slots<R>,
-    segs: &[WtcSeg],
+    meta: &[WtcLeafMeta],
     start: usize,
     end: usize,
     splits_left: usize,
@@ -6503,13 +6622,14 @@ fn compact_filter_rec<R>(
     if splits_left == 0 || end - start <= 1 {
         let src_base = src_buffer.base_ptr();
         let dst_base = dst_buffer.base_ptr();
-        for s in &segs[start..end] {
-            if s.len > 0 {
-                // SAFETY: `[s.src, s.src + s.len)` is fully init (completed
-                // leaf's survivors); the destinations of distinct segments
-                // are disjoint, and src/dst live in distinct allocations.
+        for m in &meta[start..end] {
+            if m.kept > 0 {
+                // SAFETY: `[m.start, m.start + m.kept)` is fully init
+                // (completed leaf's survivors); the destinations of distinct
+                // leaves are disjoint, and src/dst live in distinct
+                // allocations.
                 unsafe {
-                    ptr::copy_nonoverlapping(src_base.add(s.src), dst_base.add(s.dst), s.len);
+                    ptr::copy_nonoverlapping(src_base.add(m.start), dst_base.add(m.dst), m.kept);
                 };
             }
         }
@@ -6522,7 +6642,7 @@ fn compact_filter_rec<R>(
                 pool,
                 src_buffer,
                 dst_buffer,
-                segs,
+                meta,
                 start,
                 mid,
                 splits_left - 1,
@@ -6533,7 +6653,7 @@ fn compact_filter_rec<R>(
                 pool,
                 src_buffer,
                 dst_buffer,
-                segs,
+                meta,
                 mid,
                 end,
                 splits_left - 1,
@@ -6565,7 +6685,14 @@ where
     let n = input.len();
     let leaves = split_leaf_count(n, depth);
     let output = Slots::uninit(n);
-    let mut meta = vec![WtcLeafMeta { start: 0, kept: 0 }; leaves];
+    let mut meta = vec![
+        WtcLeafMeta {
+            start: 0,
+            kept: 0,
+            dst: 0,
+        };
+        leaves
+    ];
 
     // `join` re-raises the first leaf panic only after every sibling
     // completed, so at the catch point each leaf has EITHER stored its meta
@@ -6591,7 +6718,66 @@ where
     }
 
     // Compaction (shared with the owned drivers below).
-    wtc_compact(pool, output, &meta, depth)
+    wtc_compact(pool, output, &mut meta, depth)
+}
+
+/// Drive the single-pass write-then-compact filter collect over a BORROWED
+/// batch of a FALLIBLE chain — the borrowed twin of
+/// [`fused_try_filter_collect_owned_wtc`]. Short-circuits on the first `Err`;
+/// the failing leaf self-cleans through its guard and stores no meta, the
+/// walk below drops the completed leaves' survivors, and the borrowed input
+/// needs no cleanup on any path.
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
+fn fused_try_filter_collect_by_ref_wtc<'i, S, E>(
+    pool: &ComputePool,
+    input: &'i [E],
+    stages: &S,
+    depth: usize,
+) -> Result<Vec<S::Output>, S::Error>
+where
+    S: FusedTryStage<&'i E> + Sync,
+    E: Sync,
+    S::Output: Send,
+    S::Error: Send,
+{
+    let n = input.len();
+    let leaves = split_leaf_count(n, depth);
+    let output = Slots::uninit(n);
+    let mut meta = vec![
+        WtcLeafMeta {
+            start: 0,
+            kept: 0,
+            dst: 0,
+        };
+        leaves
+    ];
+
+    let result = unwind::halt_unwinding(|| {
+        write_filter_try_rec(pool, input, stages, 0, n, depth, &output, &mut meta)
+    });
+    match result {
+        Ok(Ok(())) => Ok(wtc_compact(pool, output, &mut meta, depth)),
+        Ok(Err(e)) => {
+            // The failing leaf self-cleaned; drop the completed leaves'
+            // survivors, then free the buffer as plain memory.
+            for m in &meta {
+                // SAFETY: a stored meta means the leaf completed.
+                unsafe { output.drop_range(m.start, m.start + m.kept) };
+            }
+            drop(output);
+            Err(e)
+        },
+        Err(p) => {
+            // A stored meta means the leaf completed — the panicking leaf
+            // unwound through its guard and stored nothing.
+            for m in &meta {
+                // SAFETY: as above.
+                unsafe { output.drop_range(m.start, m.start + m.kept) };
+            }
+            drop(output);
+            unwind::resume_unwinding(p);
+        },
+    }
 }
 
 /// Compaction half of every wtc driver (by-ref and owned): prefix-sum the
@@ -6604,44 +6790,39 @@ where
 fn wtc_compact<R>(
     pool: &ComputePool,
     output: Slots<R>,
-    meta: &[WtcLeafMeta],
+    meta: &mut [WtcLeafMeta],
     depth: usize,
 ) -> Vec<R>
 where
     R: Send,
 {
+    // Prefix-sum the kept counts into each leaf's final offset, in place:
+    // `dst <= start` always (offsets trail input positions by the cumulative
+    // filtered-out count).
     let mut total = 0;
-    let segs: Vec<WtcSeg> = meta
-        .iter()
-        .map(|m| {
-            let s = WtcSeg {
-                src: m.start,
-                dst: total,
-                len: m.kept,
-            };
-            total += m.kept;
-            s
-        })
-        .collect();
+    for m in meta.iter_mut() {
+        m.dst = total;
+        total += m.kept;
+    }
 
     if total.saturating_mul(size_of::<R>()) >= WTC_PARALLEL_COMPACT_MIN_BYTES {
         let dest = Slots::uninit(total);
-        compact_filter_rec(pool, &output, &dest, &segs, 0, segs.len(), depth);
+        compact_filter_rec(pool, &output, &dest, meta, 0, meta.len(), depth);
         // The n-slot buffer now holds only moved-from stale bits — freeing
         // it drops nothing. The destination is exactly survivor-sized.
         drop(output);
         return dest.into_vec();
     }
     // Sequential in-place sweep, safe because the segments are consumed in
-    // input order: each copy's write region ends at `s.dst + s.len`, at most
-    // the next segment's `src`, so nothing still to be read is clobbered.
+    // input order: each copy's write region ends at `m.dst + m.kept`, at most
+    // the next leaf's `start`, so nothing still to be read is clobbered.
     let base = output.base_ptr();
-    for s in &segs {
-        if s.len > 0 && s.dst != s.src {
-            // SAFETY: `[s.src, s.src + s.len)` is fully init (completed
-            // leaf); `ptr::copy` is memmove — one segment's own dst/src
-            // ranges can overlap.
-            unsafe { ptr::copy(base.add(s.src), base.add(s.dst), s.len) };
+    for m in meta {
+        if m.kept > 0 && m.dst != m.start {
+            // SAFETY: `[m.start, m.start + m.kept)` is fully init (completed
+            // leaf); `ptr::copy` is memmove — one leaf's own dst/src ranges
+            // can overlap.
+            unsafe { ptr::copy(base.add(m.start), base.add(m.dst), m.kept) };
         }
     }
     // `[0, total)` holds the survivors in input order; the tail is
@@ -6679,7 +6860,14 @@ where
     let input = Slots::from_vec(items);
     let leaves = split_leaf_count(n, depth);
     let output = Slots::uninit(n);
-    let mut meta = vec![WtcLeafMeta { start: 0, kept: 0 }; leaves];
+    let mut meta = vec![
+        WtcLeafMeta {
+            start: 0,
+            kept: 0,
+            dst: 0,
+        };
+        leaves
+    ];
 
     // Same walk protocol as the by-ref driver; the extra `drop(input)` is
     // sound because a panicking leaf's guard dropped its unread tail and the
@@ -6703,7 +6891,7 @@ where
     // Input fully consumed (every slot read → uninit): freeing just drops
     // the buffer.
     drop(input);
-    wtc_compact(pool, output, &meta, depth)
+    wtc_compact(pool, output, &mut meta, depth)
 }
 
 /// Drive the single-pass write-then-compact filter collect over an owned
@@ -6733,7 +6921,14 @@ where
     let input = Slots::from_vec(items);
     let leaves = split_leaf_count(n, depth);
     let output = Slots::uninit(n);
-    let mut meta = vec![WtcLeafMeta { start: 0, kept: 0 }; leaves];
+    let mut meta = vec![
+        WtcLeafMeta {
+            start: 0,
+            kept: 0,
+            dst: 0,
+        };
+        leaves
+    ];
 
     let result = unwind::halt_unwinding(|| {
         write_filter_try_rec_owned(pool, &input, stages, 0, n, depth, &output, &mut meta)
@@ -6742,7 +6937,7 @@ where
         Ok(Ok(())) => {
             // Input fully consumed: freeing just drops the buffer.
             drop(input);
-            Ok(wtc_compact(pool, output, &meta, depth))
+            Ok(wtc_compact(pool, output, &mut meta, depth))
         },
         Ok(Err(e)) => {
             // The failing leaf self-cleaned; drop the completed leaves'
@@ -6899,6 +7094,7 @@ where
 /// by `crate::scope::ScopedPipe`'s reduce/sum/count terminals). Soundness
 /// rests on the same `ComputePool::join` invariant as
 /// [`fused_collect_scoped`].
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn fused_reduce_scoped<S, T, R>(
     items: Vec<T>,
     stages: S,
@@ -6942,6 +7138,7 @@ where
 /// `pub(crate)` entry point for the scoped fold terminal — the
 /// [`fused_reduce_scoped`] counterpart over a different accumulator type
 /// (driven by `crate::scope::ScopedPipe::fold`).
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn fused_fold_scoped<S, T, A, F, C>(
     items: Vec<T>,
     stages: S,
@@ -6985,6 +7182,7 @@ where
 /// `E` keeps its `'static` bound (the hybrid dispatcher's type-erased
 /// failure slot downcasts by concrete type — same caveat as
 /// [`fused_try_collect_scoped`]).
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn fused_try_reduce_scoped<S, T, E, F>(
     items: Vec<T>,
     stages: S,
@@ -7025,6 +7223,7 @@ where
 
 /// `pub(crate)` entry point for the scoped fallible fold terminal
 /// (`ScopedTryPipe::try_fold`).
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn fused_try_fold_scoped<S, T, A, E, F, C>(
     items: Vec<T>,
     stages: S,
@@ -7130,6 +7329,7 @@ pub(crate) fn fused_for_each_range_scoped<S, F>(
 
 /// `pub(crate)` entry point for the scoped generated-index reduce terminals
 /// (`ScopedRangePipe::reduce` / `sum` / `count` / `min` / `max`).
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn fused_reduce_range_scoped<S, R>(
     range: Range<usize>,
     stages: S,
@@ -7172,6 +7372,7 @@ where
 /// `pub(crate)` entry point for the scoped generated-index fold terminal —
 /// the [`fused_reduce_range_scoped`] counterpart over a different accumulator
 /// type.
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn fused_fold_range_scoped<S, A, F, C>(
     range: Range<usize>,
     stages: S,
@@ -7290,6 +7491,7 @@ pub(super) fn fused_try_collect_by_ref<'i, S, E, F>(
     input: &'i [E],
     stages: S,
     workload: Workload,
+    mode: FilterCollectMode,
     pool: &ComputePool,
 ) -> Result<Vec<S::Output>, F>
 where
@@ -7309,7 +7511,14 @@ where
         TerminalPlan::Serial => serial_stage_try_collect(input.iter(), &stages),
         TerminalPlan::Parallel(plan) => {
             if S::MAY_FILTER {
-                join_fused_try_collect_by_ref(pool, input, &stages, 0, n, plan.depth)
+                match resolve_single_pass_filter_collect_variant(mode) {
+                    SinglePassFilterCollectVariant::Merge => {
+                        join_fused_try_collect_by_ref(pool, input, &stages, 0, n, plan.depth)
+                    },
+                    SinglePassFilterCollectVariant::Wtc => {
+                        fused_try_filter_collect_by_ref_wtc(pool, input, &stages, plan.depth)
+                    },
+                }
             } else {
                 let op = FusedTryOp(stages);
                 par_index_try_collect_by_ref(input, &op, plan, pool)
@@ -7321,6 +7530,7 @@ where
 /// Entry point for the borrowed-input reduce terminals, generic over the
 /// accumulator [`Reducer`] (driven by `PipeRef::reduce` / `fold` / `sum` /
 /// `count` in borrowed.rs — the conveniences are one-line reducer choices).
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(super) fn fused_reduce_by_ref<'i, S, E, R>(
     input: &'i [E],
     stages: S,
@@ -7365,6 +7575,7 @@ where
 /// (`TryPipeRef::try_reduce` / `try_fold`). `E` (the error type) keeps its
 /// `'static` bound — the hybrid dispatcher's type-erased failure slot
 /// downcasts by concrete type (same caveat as `fused_try_collect_by_ref`).
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(super) fn fused_try_reduce_by_ref<'i, S, E, F, R>(
     input: &'i [E],
     stages: S,

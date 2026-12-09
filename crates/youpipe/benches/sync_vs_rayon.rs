@@ -403,10 +403,32 @@ fn main() {
                 ),
                 n,
             ))
+            // Borrowed + filter caliber: the fallible twin of
+            // `sync_filter/youpipe_filter_map` over a shared slice — routes to
+            // the by-ref filter tree (`join_fused_try_collect_by_ref`) and its
+            // wtc twin (`fused_try_filter_collect_by_ref_wtc`), the A/B row
+            // for both. No input lifecycle on either side.
+            .bench(common::elements(
+                tourbillon::bench_with_setup(
+                    &common::id("try_collect/youpipe_try_filter", size),
+                    data,
+                    |data: &Vec<u64>| {
+                        black_box(
+                            youpipe::pipe_ref(data)
+                                .try_map(|&x| -> Result<u64, &'static str> { Ok(x + 1) })
+                                .filter(|&x: &u64| x % 3 == 0)
+                                .map(|x| x * 2)
+                                .try_collect()
+                                .unwrap(),
+                        );
+                    },
+                ),
+                n,
+            ))
             // Owned + filter caliber: routes to the range-based filter tree
-            // (`fused_try_filter_collect`) instead of the index fast path — the
-            // A/B row for that tree. Owned input (like `youpipe_filter_map_owned`):
-            // the clone is paid identically on both sides of any A/B.
+            // (`fused_try_filter_collect`). Owned input (like
+            // `youpipe_filter_map_owned`): the clone is paid identically on
+            // both sides of any A/B.
             .bench(common::elements(
                 tourbillon::bench_with_setup_mut(
                     &common::id("try_collect/youpipe_try_filter_owned", size),

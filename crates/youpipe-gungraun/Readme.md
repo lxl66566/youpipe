@@ -85,8 +85,26 @@ Not covered here, on purpose:
 | Bench | Groups | Rows |
 | --- | --- | --- |
 | `fused` | `cpu_heavy_{1k,100k}`, `light_{10k,100k}` | youpipe `pipe().with_compute_pool(..).map(..).collect()` vs rayon `ThreadPool::install(par_iter)` vs sequential, sharing bench ids so `compare_by_id` pairs them |
+| `fused` | `borrowed_light_100k` | leaf-loop canary: `pipe_ref(&data).map(|&x| x + 1).collect()` vs sequential — the only id that executes `par_index_leaf_by_ref`, see "Leaf-loop canary" below |
 | `channel` | `channel_1p1c` | two-thread ping-pong, 10 k items, capacity 256: youpipe MPMC (`channel`) and MPSC (`handoff::mpsc_channel`) calibers vs crossbeam `bounded` vs std `sync_channel` |
 | `stream` | `stream_{single,two}_stage` | `stream().stage()` fused pass-through and the two-stage channel path vs sequential, 10 k items |
+
+### Leaf-loop canary
+
+`borrowed_light_100k` pins the per-item leaf loop's codegen (`par_index_leaf` / `par_index_leaf_by_ref`), which has no other guard: the `LeafCleanup` counter must stay in a register, the loop must carry no per-item bounds check and the plain-store loop must stay vectorized. The leaf carries ~60 % of the row's `Instructions` at 100 K (10 K is still setup-dominated), so the regression classes are far outside the ~0.03 % row-to-row drift. Locally verified by perturbing the loop and re-reading the id:
+
+| perturbation | Instructions |
+| --- | --- |
+| clean | 1 615 996 |
+| per-item store of the guard counter (`black_box(&mut g.written)`, scalar loop) | 1 915 286 (+18.5 %) |
+| opaque per-item input pointer (volatile load, no vectorization) | 1 915 174 (+18.5 %) |
+| bounds check per item (`for (i, slot) in output.iter_mut().enumerate()` + `&input[i]`, lengths uncorrelated for LLVM) | 1 815 927 (+12.4 %) |
+
+A redundant `input[i]` / `output[i]` rewrite that keeps the `written < n` loop shape does not move the id: LLVM proves it in-bounds and removes it. The canary therefore pins the loop shape, not a literal bounds test. Gate with the baseline workflow above:
+
+```bash
+cargo bench -p youpipe-gungraun --bench fused -- '*borrowed*' --baseline=main --callgrind-limits='ir=2%'
+```
 
 First cross-library readings (process totals, so read deltas): at 1 K
 cpu_heavy youpipe pays ~8.7 % more instructions than rayon (fixed dispatch

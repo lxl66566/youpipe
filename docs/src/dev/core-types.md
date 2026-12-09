@@ -181,6 +181,16 @@ done (same soundness invariant as `ScopedPipe`). `TryPipeRef` is the fallible
 counterpart (`E: 'static`, same erased-failure-slot caveat as
 `ScopedTryPipe`).
 
+Every filter-collect builder (`Pipe` / `TryPipe` / `PipeRef` / `TryPipeRef` /
+`RangePipe` / `ScopedPipe` / `ScopedTryPipe` / `ScopedRangePipe`) carries
+`with_filter_collect(FilterCollectMode)` (see the `collect` dispatch above):
+the borrowed and scoped builders feed the same `self.exec.config.filter_collect`
+field into their terminals, so a `PipelineConfig` mode reaches every filter
+core. The borrowed fallible collect resolves it through the single-pass subset
+(`Ctp` degrades) with `Auto` keeping the merge tree — the wtc core is opt-in
+there (readings in [benchmarks/sync-fused.md](benchmarks/sync-fused.md)
+"Fallible `try_map().try_collect()`").
+
 ### `RangePipe<S, O>` — Generated-Index Fused Pipeline
 
 `pipe_range(0..n)` is the zero-materialization entry: the item at index `i`
@@ -296,7 +306,11 @@ impl<S, I, O> Pipe<S, I, O> {
 - **`MAY_FILTER == true`** — `fused_filter_collect` claims disjoint ranges of a
   shared `Slots` input, each leaf filters into a per-leaf `Vec`, results merged
   by `extend`. (Replaced the old `Vec::split_off` tree — one allocation +
-  memcpy per internal node — measured −6…−9 % at 100 k.)
+  memcpy per internal node — measured −6…−9 % at 100 k.) Per-run heap traffic
+  is one `Vec` per leaf plus one `extend` reallocation per internal node (32
+  leaves + 15 at 10 k, 128 + 63 at 100 k); the single-pass variants are O(1)
+  (`meta` + output, plus the compaction destination for wtc) — see
+  [benchmarks/sync-fused.md](benchmarks/sync-fused.md) "Per-run heap traffic".
 
 `.try_collect()` dispatches on `S::MAY_FILTER`:
 
@@ -319,6 +333,10 @@ impl<S, I, O> Pipe<S, I, O> {
 #### Empty batches — the terminal prologue
 
 Every terminal over an empty batch returns its identity (`Vec::new()`, `None`, `0`, `init`, the empty `Sum`, `Ok(..)`) **before** resolving the exec pool. The pool is the scheduling substrate, so a batch with no items has nothing to schedule on; resolving it anyway acquires a transient pool through the process-wide recycling cache (`with_compute_workers` / `with_oversubscribe`), which a cold cache turns into spawning the whole thread population for zero items (13-worker probe: 401 µs → 80 ns, and the pool cache stays empty). `Pipe` / `PipeRef` / `ScopedPipe` / `RangePipe` all honour it; `tests/empty_batch_pool.rs` counts `ComputePool::clear_cached_pools()` across every terminal kind.
+
+#### `hotpath::measure` — every terminal entry, plus the cores
+
+The fused engine's profile frames come from `#[cfg_attr(feature = "hotpath", hotpath::measure)]` on exactly two tiers, never a third: **every terminal entry** in `builder/typed/fused.rs` (the owned / borrowed / scoped / scoped-range `fused_{collect,for_each,try_collect,reduce,fold,try_reduce,try_fold}` wrappers and the streaming pass-through pair `fused_pass_{collect,reduce}`) plus the **per-chunk cores** (`par_index_leaf[_by_ref]`, `par_index_collect[_by_ref]`, `par_reduce*`, the filter cores). Entry wrappers run once per pipeline call, so their guard cost lands on the run's fixed overhead and a profile shows one frame per terminal kind; the per-item closures carry none (the same guard on a per-item path inflates per-item cost ~2.6× — compare distributions, never absolute wall time; see [benchmarks/attribution.md](benchmarks/attribution.md)). Annotating only some terminal kinds biases attribution toward the instrumented ones: a profile with a `collect` frame and no `reduce` frame reads as if the reduce path were free.
 
 #### `Pipe::for_each()` / `ScopedPipe::for_each()` — Side-Effect Terminal
 

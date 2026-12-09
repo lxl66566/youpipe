@@ -1,8 +1,8 @@
 use std::{marker::PhantomData, ops::Range};
 
 use crate::builder::{
-    CountReducer, ExecOptions, Filter, FusedStage, FusedTryStage, Identity, InfallibleChain,
-    MapErr, OptionReducer, StageMarker, SumReducer, SyncMap, TryMap, exec_setters,
+    CountReducer, ExecOptions, Filter, FilterCollectMode, FusedStage, FusedTryStage, Identity,
+    InfallibleChain, MapErr, OptionReducer, StageMarker, SumReducer, SyncMap, TryMap, exec_setters,
     fused_collect_range_scoped, fused_collect_scoped, fused_fold_range_scoped, fused_fold_scoped,
     fused_for_each_range_scoped, fused_for_each_scoped, fused_reduce_range_scoped,
     fused_reduce_scoped, fused_try_collect_scoped, fused_try_fold_scoped, fused_try_reduce_scoped,
@@ -183,6 +183,16 @@ impl<'env, S, I, O> ScopedPipe<'env, S, I, O> {
             "```";
     }
 
+    /// Set the filter collect implementation for this chain — see
+    /// [`FilterCollectMode`]. Owned filter collects default to the merge
+    /// tree; `Ctp` degrades to it (a count pass cannot re-run consumed
+    /// items), `Wtc` selects the single-pass write-then-compact core.
+    /// Output is identical across variants.
+    pub fn with_filter_collect(mut self, mode: FilterCollectMode) -> Self {
+        self.exec.config.filter_collect = mode;
+        self
+    }
+
     /// Append a synchronous map stage: `Fn(O) -> N`. The output type changes
     /// to `N`; the pipeline input `I` is unchanged.
     pub fn map<N>(
@@ -302,6 +312,16 @@ pub struct ScopedRangePipe<'env, S = Identity, O = usize> {
 
 impl<S, O> ScopedRangePipe<'_, S, O> {
     exec_setters! {}
+
+    /// Set the filter collect implementation for this chain — see
+    /// [`FilterCollectMode`]. Owned filter collects default to the merge
+    /// tree; `Ctp` degrades to it (a count pass cannot re-run consumed
+    /// items), `Wtc` selects the single-pass write-then-compact core.
+    /// Output is identical across variants.
+    pub fn with_filter_collect(mut self, mode: FilterCollectMode) -> Self {
+        self.exec.config.filter_collect = mode;
+        self
+    }
 }
 
 impl<'env, S, O> ScopedRangePipe<'env, S, O>
@@ -553,6 +573,16 @@ impl<'env, S, I, O, E> ScopedTryPipe<'env, S, I, O, E> {
     exec_setters! {
         with_compute_workers:
             "Only this and `with_workload` affect the fused path.";
+    }
+
+    /// Set the filter collect implementation for this chain — see
+    /// [`FilterCollectMode`]. Owned filter collects default to the merge
+    /// tree; `Ctp` degrades to it (a count pass cannot re-run the chain),
+    /// `Wtc` selects the single-pass write-then-compact core. Output is
+    /// identical across variants.
+    pub fn with_filter_collect(mut self, mode: FilterCollectMode) -> Self {
+        self.exec.config.filter_collect = mode;
+        self
     }
 
     /// Append an infallible map stage. The error type `E` is unchanged.

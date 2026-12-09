@@ -161,9 +161,55 @@ fused_rows!(
     sq_light
 );
 
+// Leaf-loop canary: the only id that executes `par_index_leaf_by_ref` (the
+// borrowed-input leaf; the `light_*` rows above drive the owned
+// `par_index_leaf`). The leaf carries ~60 % of this row's instructions at 100K
+// (10K is still setup-dominated), so a per-item guard store, a length-opaque
+// bounds check or a dropped vectorization moves the id by 12-18 % against the
+// ~0.05 % row-to-row drift. See docs/src/dev/benchmarks/counters.md
+// "Leaf-loop canary".
+fn yp_borrowed_light(pools: Pools, data: Vec<u64>) -> usize {
+    let (pool, _rayon) = pools;
+    let r: Vec<u64> = youpipe::pipe_ref(&data)
+        .with_compute_pool(pool)
+        .map(|&x| black_box(x.wrapping_add(1)))
+        .collect();
+    black_box(r.len())
+}
+
+fn sq_borrowed_light(pools: Pools, data: Vec<u64>) -> usize {
+    drop(pools);
+    let r: Vec<u64> = data.iter().map(|&x| black_box(x + 1)).collect();
+    black_box(r.len())
+}
+
+#[library_benchmark]
+#[bench::size_100k(youpipe_gungraun::both_pools(), data(100_000))]
+fn yp_borrowed_light_100k(pools: Pools, data: Vec<u64>) -> usize {
+    yp_borrowed_light(pools, data)
+}
+
+#[library_benchmark]
+#[bench::size_100k(youpipe_gungraun::both_pools(), data(100_000))]
+fn sq_borrowed_light_100k(pools: Pools, data: Vec<u64>) -> usize {
+    sq_borrowed_light(pools, data)
+}
+
+library_benchmark_group!(
+    name = borrowed_light_100k,
+    compare_by_id = true,
+    benchmarks = [yp_borrowed_light_100k, sq_borrowed_light_100k]
+);
+
 // Invoked at item position: the macro expands to the `fn main` itself. A
 // `fn main() { main!(...) }` wrapper compiles but silently does nothing.
 main!(
     config = common::count_all_threads(),
-    library_benchmark_groups = [cpu_heavy_1k, cpu_heavy_100k, light_10k, light_100k]
+    library_benchmark_groups = [
+        cpu_heavy_1k,
+        cpu_heavy_100k,
+        light_10k,
+        light_100k,
+        borrowed_light_100k
+    ]
 );

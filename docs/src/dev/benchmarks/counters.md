@@ -116,6 +116,29 @@ cargo bench -p youpipe-gungraun            # ~1 min, all three bench files
 cargo bench -p youpipe-gungraun -- --save-baseline=main
 ```
 
+### Leaf-loop canary
+
+The fused index core's per-item loop (`par_index_leaf` / `par_index_leaf_by_ref`) was audited by hand with a temporary `#[inline(never)]` + `cargo asm`: the `LeafCleanup` guard's `written` counter stays in a register, no per-item bounds check remains, the plain RFO store loop vectorizes and the NT branch stays a separate scalar copy (readings in [sync-fused.md](sync-fused.md) "Leaf codegen is not the remaining overhead"). Nothing reproduced that, so `fused::borrowed_light_100k::yp_borrowed_light_100k` now pins it: `pipe_ref(&data).map(|&x| x + 1).collect()` at 100 K items, the only id that executes `par_index_leaf_by_ref` (`light_*` drives the owned leaf). The sequential sibling `sq_borrowed_light_100k` shares the bench id for `compare_by_id`; both rows pay the same `both_pools()` setup.
+
+100 K, not 10 K: the leaf carries ~60 % of the row's instructions at 100 K (1 615 996 process total) while 10 K is still setup-dominated, and one row runs in ~0.2 s under valgrind. The id reproduces to ~0.05 % run-to-run (two orders of magnitude below the target deltas). Sensitivity, measured by perturbing the borrowed leaf's plain loop and re-reading the id against a saved baseline:
+
+| perturbation | Instructions | delta |
+| --- | --- | --- |
+| clean | 1 615 996 | — |
+| per-item store of `g.written` (`black_box(&mut g.written)`; forces the counter to memory and the loop scalar) | 1 915 286 | +18.5 % |
+| opaque per-item input pointer (`ptr::read_volatile(&in_ptr.add(i))`; same work, vectorizer lost) | 1 915 174 | +18.5 % |
+| bounds check per item (`for (i, slot) in output.iter_mut().enumerate()` + `&input[i]`; LLVM cannot correlate the two slice lengths) | 1 815 927 | +12.4 % |
+
+A redundant index rewrite inside the existing `written < n` loop shape does **not** move the id — LLVM proves `i < n` and removes the check (measured: −0.05 %, i.e. noise). The canary pins the loop *shape* (counter in a register, no per-item re-entry into a length-oblivious loop, vectorized stores); a literal bounds test only survives when the loop stops being expressible over `0..n`.
+
+Gate (the whole group ≈ 0.4 s). Requires valgrind ≥ 3.20 and a `gungraun-runner` version-matched to the `gungraun` dev-dependency (`GUNGRAUN_RUNNER=/path/to/gungraun-runner` when it is not the `PATH` one). The bench targets are `test = false`, so `cargo test` never runs them: on a host without valgrind the id stays dormant and activates on CI:
+
+```sh
+cargo bench -p youpipe-gungraun -- --save-baseline=main    # after a known-good state
+cargo bench -p youpipe-gungraun --bench fused -- '*borrowed*' \
+    --baseline=main --callgrind-limits='ir=2%'            # exit 3 on regression
+```
+
 Worktree pitfall: in a linked worktree the base commit cannot be checked out by branch name (`git switch main` fails, the branch is held by the main checkout). Detach instead (`git switch --detach <sha>`), save the baseline, then switch back to the branch under test for the comparison (2026-10-20).
 
 ## Lab bench crate layout (`crates/youpipe-bench`)

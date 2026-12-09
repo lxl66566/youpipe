@@ -400,6 +400,16 @@ pub struct TryPipeRef<'a, S, T, O, E = std::convert::Infallible> {
 impl<'a, S, T, O, E> TryPipeRef<'a, S, T, O, E> {
     exec_setters! {}
 
+    /// Set the filter collect implementation for this chain — see
+    /// [`FilterCollectMode`]. The fallible filter collect defaults to the
+    /// merge tree; `Ctp` degrades to it (a count pass cannot re-run the
+    /// chain), `Wtc` selects the single-pass write-then-compact core.
+    /// Output is identical across modes.
+    pub fn with_filter_collect(mut self, mode: FilterCollectMode) -> Self {
+        self.exec.config.filter_collect = mode;
+        self
+    }
+
     /// Append an infallible map stage. The error type `E` is unchanged.
     pub fn map<N>(
         self,
@@ -503,7 +513,13 @@ where
         }
         let exec = self.exec.resolve();
         let pool = exec.as_pool();
-        fused_try_collect_by_ref(self.items, self.stages, self.exec.config.workload, pool)
+        fused_try_collect_by_ref(
+            self.items,
+            self.stages,
+            self.exec.config.workload,
+            self.exec.config.filter_collect,
+            pool,
+        )
     }
 
     /// Execute the fused fallible pipeline and reduce the outputs,
