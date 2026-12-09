@@ -74,6 +74,7 @@ pub mod builder;
 pub mod executor;
 pub mod graph;
 pub mod handoff;
+pub(crate) mod knob;
 pub(crate) mod pool;
 pub mod prelude;
 pub mod runtime;

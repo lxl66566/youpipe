@@ -27,6 +27,7 @@ use super::{
 use crate::{
     builder::config::{FilterCollectMode, PipelineConfig, Workload},
     executor::compute::ComputePool,
+    knob,
     pool::{
         job::{Job, JobRef},
         latch::{CountLatch, Latch},
@@ -450,16 +451,13 @@ const NT_AUTO_MIN_BYTES: usize = 8 << 20;
 
 fn nt_store_policy() -> NtStorePolicy {
     static POLICY: OnceLock<NtStorePolicy> = OnceLock::new();
-    *POLICY.get_or_init(|| match std::env::var("YOUPIPE_NT_STORE") {
-        Err(_) => NtStorePolicy::Auto,
-        Ok(v) => match v.as_str() {
-            "0" => NtStorePolicy::Off,
-            "1" => NtStorePolicy::On,
-            other => panic!(
-                "YOUPIPE_NT_STORE: invalid value {other:?} (leave unset for auto, \"0\" to force \
-                 off, \"1\" to force on)"
-            ),
-        },
+    *POLICY.get_or_init(|| {
+        knob::spell_knob(
+            "YOUPIPE_NT_STORE",
+            NtStorePolicy::Auto,
+            &[("0", NtStorePolicy::Off), ("1", NtStorePolicy::On)],
+            "\"0\"/\"1\"",
+        )
     })
 }
 
@@ -1775,8 +1773,7 @@ const ASSIST_RESERVE_CHUNKS: usize = 1;
 /// `YOUPIPE_ONPOOL_HYBRID` so A/B benchmarks compare the same binary:
 /// recompiles swing tight benchmarks by tens of percent through pure
 /// code-layout shifts (the established methodology — see
-/// `YOUPIPE_OVERSPLIT`). A/B scripts must pin each side's value (`0`, `1`,
-/// `2`); any other non-"0" value means level 1, the pre-levels semantics.
+/// `YOUPIPE_OVERSPLIT`). A/B scripts pin each side's value (`0`, `1`, `2`).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OnpoolHybrid {
     /// Every on-pool caller takes the pre-hybrid single tree.
@@ -1791,10 +1788,17 @@ enum OnpoolHybrid {
 
 fn onpool_hybrid_mode() -> OnpoolHybrid {
     static MODE: OnceLock<OnpoolHybrid> = OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("YOUPIPE_ONPOOL_HYBRID").as_deref() {
-        Err(_) | Ok("0") => OnpoolHybrid::Off,
-        Ok("2") => OnpoolHybrid::LocalDeque,
-        Ok(_) => OnpoolHybrid::Injector,
+    *MODE.get_or_init(|| {
+        knob::spell_knob(
+            "YOUPIPE_ONPOOL_HYBRID",
+            OnpoolHybrid::Injector,
+            &[
+                ("0", OnpoolHybrid::Off),
+                ("1", OnpoolHybrid::Injector),
+                ("2", OnpoolHybrid::LocalDeque),
+            ],
+            "\"0\" (single tree) / \"1\" (injector chunks) / \"2\" (driver local deque)",
+        )
     })
 }
 
@@ -3312,12 +3316,7 @@ const BALANCED_OVERSPLIT: usize = 4;
 /// to swing tight benchmarks by tens of percent.
 fn unbalanced_oversplit() -> usize {
     static FACTOR: OnceLock<usize> = OnceLock::new();
-    *FACTOR.get_or_init(|| {
-        std::env::var("YOUPIPE_OVERSPLIT")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(64)
-    })
+    *FACTOR.get_or_init(|| knob::opt_usize_knob("YOUPIPE_OVERSPLIT").unwrap_or(64))
 }
 
 /// Oversplit factor for the fork/join tree, adapting to batch size.
@@ -3397,11 +3396,7 @@ const UNBALANCED_SLACK_WIDE_MIN_PER_CHUNK: usize = 48;
 /// stay coarse enough for per-chunk overhead to amortize.
 fn unbalanced_chunk_slack(n: usize, num_threads: usize) -> usize {
     static FACTOR: OnceLock<Option<usize>> = OnceLock::new();
-    let factor = FACTOR.get_or_init(|| {
-        std::env::var("YOUPIPE_CHUNK_SLACK")
-            .ok()
-            .and_then(|v| v.parse().ok())
-    });
+    let factor = FACTOR.get_or_init(|| knob::opt_usize_knob("YOUPIPE_CHUNK_SLACK"));
     if let Some(v) = factor {
         return *v;
     }
@@ -5537,18 +5532,17 @@ enum FilterCollectVariant {
 /// `nt_store_policy` for why failing loudly beats silently misreading a knob.
 fn env_filter_collect_override() -> Option<FilterCollectVariant> {
     static VARIANT: OnceLock<Option<FilterCollectVariant>> = OnceLock::new();
-    *VARIANT.get_or_init(|| match std::env::var("YOUPIPE_FILTER_COLLECT") {
-        Err(_) => None,
-        Ok(v) => match v.as_str() {
-            "merge" => Some(FilterCollectVariant::Merge),
-            "ctp" => Some(FilterCollectVariant::Ctp),
-            "wtc" => Some(FilterCollectVariant::Wtc),
-            other => panic!(
-                "YOUPIPE_FILTER_COLLECT: invalid value {other:?} (leave unset for the Auto length \
-                 gate, or \"merge\" for the merge tree, \"ctp\" for count-then-place, \"wtc\" for \
-                 write-then-compact)"
-            ),
-        },
+    *VARIANT.get_or_init(|| {
+        knob::spell_knob(
+            "YOUPIPE_FILTER_COLLECT",
+            None,
+            &[
+                ("merge", Some(FilterCollectVariant::Merge)),
+                ("ctp", Some(FilterCollectVariant::Ctp)),
+                ("wtc", Some(FilterCollectVariant::Wtc)),
+            ],
+            "\"merge\" (merge tree) / \"ctp\" (count-then-place) / \"wtc\" (write-then-compact)",
+        )
     })
 }
 

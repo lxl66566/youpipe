@@ -2,6 +2,10 @@
 
 Every knob has a sensible default; tune only when a measured problem points at one.
 
+## Knob grammar
+
+Every `YOUPIPE_*` knob parses through one grammar: unset or empty = the knob's default; `"0"`/`"1"` switch a boolean knob; a decimal is the knob's numeric value (a batch cap, a slot count, a µs window); any other value panics at first use, naming the variable and the forms it accepts. The rows and sections below list each knob's own forms and default.
+
 ## Knob overview
 
 | Knob | Effect | Applies to | Reach for when |
@@ -31,7 +35,7 @@ Every knob has a sensible default; tune only when a measured problem points at o
 | `YOUPIPE_STREAM_TX_BATCH` | stream stage/expand workers flush the mapped claim batch (`try_send_batch` per free run; default on; `"0"` = per-item `send`) | streaming (pure-sync chains fully; async-tailed chains per `YOUPIPE_ASYNC_TX_BATCH`) | leave on — 1.6–3× on multi-stage light-item chains; `"0"` only to isolate the knob in a bench |
 | `YOUPIPE_ASYNC_TX_BATCH` | which hops of an async-tailed chain may batch their sends: default = only the hop into the async stage (the mixed ring); `"0"` = the historical per-item gate on every async-chain hop; `"1"` = every hop (measured loss); an explicit value shadows `with_async_tx_gate` | streaming (chains containing an async stage) | leave at the default — it stacks with `YOUPIPE_CLAIM_SCALE` (−33 % on `stage().stage_async()` @1K); `"0"` if chasing a regression on an async chain |
 | `YOUPIPE_CLAIM_SCALE` | stage/expand/node workers' claim bound grows with the observed ring backlog (doubles on full claims, collapses to the per-worker share on partial/park; default on) | streaming + graph (async-fed faces only — async-tailed stream chains and graph sync/expand nodes whose output feeds an async node; pure-sync chains/nodes keep the fixed share) | leave on — it amortizes the ring-head CAS under an async consumer (−33 % on `stage().stage_async()` @1K stream, −6…−7 % on the graph `chain_async` shapes @100K); `"0"` only to isolate the knob in a bench |
-| `YOUPIPE_ASYNC_OUTLET_BATCH` | async-producer outlet (mux drivers, graph async broadcast/unicast, graph `source_async` feeds) delivers drained clusters per edge via `try_send_batch` prefix + per-item awaited fallback (default on, cap 64; `"0"` = per-item; `"N"` = explicit cap) | streaming + graph (async stages/nodes/sources) | leave on — −4…−16 % on the async broadcast/fan-in graph shapes, −3 % on source-fed fan-out @1K and −5 % on async terminals @100K, parky IO shapes flat (see [dev/benchmarks/graph](../dev/benchmarks/graph.md)); `"0"` only to isolate the knob in a bench; a distinct hop from `YOUPIPE_ASYNC_TX_BATCH` |
+| `YOUPIPE_ASYNC_OUTLET_BATCH` | async-producer outlet (mux drivers, graph async broadcast/unicast, graph `source_async` feeds) delivers drained clusters per edge via `try_send_batch` prefix + per-item awaited fallback (default on, cap 64; `"0"` = per-item; `"N"` = explicit cap in 2..=4096) | streaming + graph (async stages/nodes/sources) | leave on — −4…−16 % on the async broadcast/fan-in graph shapes, −3 % on source-fed fan-out @1K and −5 % on async terminals @100K, parky IO shapes flat (see [dev/benchmarks/graph](../dev/benchmarks/graph.md)); `"0"` only to isolate the knob in a bench; a distinct hop from `YOUPIPE_ASYNC_TX_BATCH` |
 | `YOUPIPE_ASYNC_CLAIM_BATCH` | async stage drivers' intake claims batch per ring-cursor run (`try_claim_batch`; default on, cap 64; the run is clamped to the driver's free admission capacity — the async twin of the sync claim path's per-worker share; `"0"` = per-item; `"N"` = explicit cap) | streaming (async stages — native-batch intakes only; the graph fan-in's fill-loop intake compiles the arm out, `AsyncIntake::NATIVE_CLAIM_BATCH`) | leave on — −5.8…−10.5 % stable on the CPU-paced merged-ring shapes (`async_pair_cpu_merged/1K`, `async1_*`), parky IO gates flat; `"0"` only to isolate the knob in a bench |
 | `YOUPIPE_ASYNC_DRAIN_BATCH` | async terminal collectors' burst drain batches its ready runs (`try_recv_batch`, one MPSC cursor store per run; default off — the A/B read noise on every terminal-paced row, todo #50; `"1"` = on at cap 64; `"N"` = explicit cap) | streaming (async terminal collectors) | no measured shape justifies enabling it — the claim-side knob dominates these shapes; kept as the A/B vehicle | 
 | `YOUPIPE_RING_CACHE` | per-run channel rings recycled across runs: the handoff factories park each fresh ring's shared handle and the next construction of the same (channel type, capacity) rebuilds endpoints over it via the crossfire fork's `try_reset` (default off — measured a REGRESSION on its target shapes: the allocator's tcache already recycles the chunks; `"1"` = on; ≤48 rings / ≤64 KiB per ring / ≤2 MiB total) | streaming + graph (per-run construction cost) | nothing measured justifies enabling it (todo #45 A/B, [dev/benchmarks/graph](../dev/benchmarks/graph.md) "Per-run ring recycling: falsified"); kept as the A/B vehicle; a cancelled run's leftover items defer their drops to the next same-key construction |
@@ -152,9 +156,7 @@ eligible 8-byte outputs of at least 8 MiB per whole batch are
 written with non-temporal (streaming) stores that bypass the cache
 hierarchy — at those sizes removing read-for-ownership traffic and L3
 pollution dominates everything else. Runtime-overridable tri-state via
-`YOUPIPE_NT_STORE`: unset = auto, `"0"` = force off, `"1"` = force on
-(any other value panics — an early A/B passed `=off` and silently
-enabled NT on both sides).
+`YOUPIPE_NT_STORE`: unset = auto, `"0"` = force off, `"1"` = force on.
 
 `YOUPIPE_SPIN_ANCHOR=<µs>` (unset/`"0"` = off, suggested `20`–`30`):
 before each blocking recv, a sync stage/expand/fence worker spins

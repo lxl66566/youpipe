@@ -6,7 +6,10 @@
 
 use std::{sync::Arc, time::Instant};
 
-use crate::handoff::{Claim, ClosedSet, Receiver, SpinBudget, SpinPoll, claim_poll};
+use crate::{
+    handoff::{Claim, ClosedSet, Receiver, SpinBudget, SpinPoll, claim_poll},
+    knob,
+};
 
 // ── Graph data-plane batching knob ──
 //
@@ -27,14 +30,7 @@ static GRAPH_TX_BATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 /// Batched output delivery on by default; "0" recovers the per-item `send`
 /// loops.
 pub(crate) fn graph_tx_batch() -> bool {
-    *GRAPH_TX_BATCH.get_or_init(|| match std::env::var("YOUPIPE_GRAPH_TX_BATCH") {
-        Ok(v) if v == "1" || v.is_empty() => true,
-        Ok(v) if v == "0" => false,
-        Ok(other) => panic!(
-            "YOUPIPE_GRAPH_TX_BATCH: invalid value {other:?} (leave unset or use \"0\"/\"1\")"
-        ),
-        Err(_) => true,
-    })
+    *GRAPH_TX_BATCH.get_or_init(|| knob::bool_knob("YOUPIPE_GRAPH_TX_BATCH", true))
 }
 
 /// Fair fan-in over the shared receivers of one node's input edges, owned by

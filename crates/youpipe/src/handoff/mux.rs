@@ -46,7 +46,10 @@ use super::{
     },
     worker::cancel_active,
 };
-use crate::sync::CancellationToken;
+use crate::{
+    knob::{self, Tier},
+    sync::CancellationToken,
+};
 
 #[derive(Clone, Copy)]
 enum MuxPolicy {
@@ -61,17 +64,10 @@ enum MuxPolicy {
 static POLICY: std::sync::OnceLock<MuxPolicy> = std::sync::OnceLock::new();
 
 fn policy() -> MuxPolicy {
-    *POLICY.get_or_init(|| match std::env::var("YOUPIPE_ASYNC_MUX") {
-        Ok(v) if v == "1" || v.is_empty() => MuxPolicy::Runtime,
-        Ok(v) if v == "0" => MuxPolicy::Off,
-        Ok(v) => match v.parse::<usize>() {
-            Ok(n) if n >= 2 => MuxPolicy::Fixed(n),
-            _ => panic!(
-                "YOUPIPE_ASYNC_MUX: invalid value {v:?} (leave unset, or use \"0\"/\"1\"/a driver \
-                 count >= 2)"
-            ),
-        },
-        Err(_) => MuxPolicy::Runtime,
+    *POLICY.get_or_init(|| match knob::tier_knob("YOUPIPE_ASYNC_MUX") {
+        None | Some(Tier::On) => MuxPolicy::Runtime,
+        Some(Tier::Off) => MuxPolicy::Off,
+        Some(Tier::Explicit(drivers)) => MuxPolicy::Fixed(drivers),
     })
 }
 

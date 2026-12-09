@@ -1,7 +1,7 @@
 // The async-tail tx-batch gate and chain-floor-tier enums live with the
 // other public config types (re-exported from the crate root); this module
 // is their env-tier source of truth.
-use crate::{AsyncTxGate, ChainFloor, ShardDepth};
+use crate::{AsyncTxGate, ChainFloor, ShardDepth, knob};
 
 pub mod channel;
 // Crate-internal: closed-input bookkeeping shared by the sharded terminal's
@@ -41,31 +41,19 @@ pub(crate) mod worker;
 // recover the per-item loops.
 //
 // Values: unset = on with the default batch cap; "0" = off; "1" = on with
-// the default cap; "N" (>=2) = on with cap N, clamped to 4096 (the cap
-// bounds both the claim size and the per-consumer scratch buffer).
+// the default cap; "N" (>=2) = on with cap N, capped at 4096 (the cap bounds
+// both the claim size and the per-consumer scratch buffer).
 
 /// Default batch cap: comfortably above the observed terminal burst sizes
 /// (p50 burst ~3, ordered ~24) while keeping the scratch buffer in one or
 /// two cache pages.
-pub(crate) const DEFAULT_BATCH_RECV_CAP: usize = 64;
+pub(crate) const DEFAULT_BATCH_RECV_CAP: usize = knob::DEFAULT_CAP;
 
 static BATCH_RECV: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 
 /// Batch cap for the streaming data plane; 0 = batching off.
 pub(crate) fn batch_recv_cap() -> usize {
-    *BATCH_RECV.get_or_init(|| match std::env::var("YOUPIPE_BATCH_RECV") {
-        Ok(v) if v == "1" || v.is_empty() => DEFAULT_BATCH_RECV_CAP,
-        Ok(v) if v == "0" => 0,
-        Ok(v) => match v.parse::<usize>() {
-            Ok(n) if (2..=4096).contains(&n) => n,
-            _ => panic!(
-                "YOUPIPE_BATCH_RECV: invalid value {v:?} (leave unset, or use \"0\"/\"1\"/a cap \
-                 in 2..=4096)"
-            ),
-        },
-        // Unset = the default-on policy (see the knob comment above).
-        Err(_) => DEFAULT_BATCH_RECV_CAP,
-    })
+    *BATCH_RECV.get_or_init(|| knob::cap_knob("YOUPIPE_BATCH_RECV", DEFAULT_BATCH_RECV_CAP))
 }
 
 // ── Per-pipeline data-plane policy: precedence tiers (r4 audit) ──
@@ -106,18 +94,8 @@ static SHARDED_TERM: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::ne
 
 /// Env tier of the sharded-terminal knob: `None` = unset (the config tier
 /// applies), `Some(v)` = explicitly pinned (shadows the config tier).
-/// Explicit values: `Some(true)` = "1" or empty, `Some(false)` = "0";
-/// anything else panics at first use.
 pub(crate) fn sharded_term_env() -> Option<bool> {
-    *SHARDED_TERM.get_or_init(|| match std::env::var("YOUPIPE_SHARDED_TERM") {
-        Ok(v) if v == "1" || v.is_empty() => Some(true),
-        Ok(v) if v == "0" => Some(false),
-        Ok(other) => {
-            panic!("YOUPIPE_SHARDED_TERM: invalid value {other:?} (leave unset or use \"0\"/\"1\")")
-        },
-        // Unset = fall through to the config tier (see `resolve_knob`).
-        Err(_) => None,
-    })
+    *SHARDED_TERM.get_or_init(|| knob::opt_bool_knob("YOUPIPE_SHARDED_TERM"))
 }
 
 // `YOUPIPE_SHARDED_TERM_ASYNC=1` is the async-terminal flavour of the same
@@ -129,14 +107,7 @@ pub(crate) fn sharded_term_env() -> Option<bool> {
 static SHARDED_TERM_ASYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 pub(crate) fn sharded_term_async_enabled() -> bool {
-    *SHARDED_TERM_ASYNC.get_or_init(|| match std::env::var("YOUPIPE_SHARDED_TERM_ASYNC") {
-        Ok(v) if v == "1" => true,
-        Ok(v) if v == "0" || v.is_empty() => false,
-        Ok(other) => panic!(
-            "YOUPIPE_SHARDED_TERM_ASYNC: invalid value {other:?} (leave unset or use \"0\"/\"1\")"
-        ),
-        Err(_) => false,
-    })
+    *SHARDED_TERM_ASYNC.get_or_init(|| knob::bool_knob("YOUPIPE_SHARDED_TERM_ASYNC", false))
 }
 
 // `YOUPIPE_RING_CACHE=1` (todo #45) recycles per-run channel rings: a
@@ -158,14 +129,7 @@ pub(crate) fn sharded_term_async_enabled() -> bool {
 static RING_CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 pub(crate) fn ring_recycle_enabled() -> bool {
-    *RING_CACHE.get_or_init(|| match std::env::var("YOUPIPE_RING_CACHE") {
-        Ok(v) if v == "1" => true,
-        Ok(v) if v == "0" || v.is_empty() => false,
-        Ok(other) => {
-            panic!("YOUPIPE_RING_CACHE: invalid value {other:?} (leave unset or use \"0\"/\"1\")")
-        },
-        Err(_) => false,
-    })
+    *RING_CACHE.get_or_init(|| knob::bool_knob("YOUPIPE_RING_CACHE", false))
 }
 
 // `YOUPIPE_SHARD_DEPTH` (todo #48) floors the sync sharded terminal's
@@ -201,21 +165,15 @@ static SHARD_DEPTH: std::sync::OnceLock<Option<ShardDepth>> = std::sync::OnceLoc
 
 /// Env tier of the shard-depth knob: `None` = unset (the config tier
 /// applies), `Some(depth)` = explicitly pinned (shadows the config tier).
-/// Values: unset = fall through; `"1"`/empty = the claim-cap tier; `"0"` =
-/// off; a decimal `>= 2` = an explicit per-shard floor in slots.
+/// Values: `"1"` = the claim-cap tier; `"0"` = off; a decimal `>= 2` = an
+/// explicit per-shard floor in slots.
 pub(crate) fn shard_depth_env() -> Option<ShardDepth> {
-    *SHARD_DEPTH.get_or_init(|| match std::env::var("YOUPIPE_SHARD_DEPTH") {
-        Ok(v) if v == "1" || v.is_empty() => Some(ShardDepth::ClaimCap),
-        Ok(v) if v == "0" => Some(ShardDepth::Off),
-        Ok(other) => match other.parse::<usize>() {
-            Ok(n) if n >= 2 => Some(ShardDepth::Slots(std::num::NonZeroUsize::new(n).unwrap())),
-            _ => panic!(
-                "YOUPIPE_SHARD_DEPTH: invalid value {other:?} (leave unset or use \"0\"/\"1\" or \
-                 a per-shard floor >= 2)"
-            ),
-        },
-        // Unset = fall through to the config tier (see `resolve_knob`).
-        Err(_) => None,
+    *SHARD_DEPTH.get_or_init(|| {
+        knob::tier_knob("YOUPIPE_SHARD_DEPTH").map(|tier| match tier {
+            knob::Tier::Off => ShardDepth::Off,
+            knob::Tier::On => ShardDepth::ClaimCap,
+            knob::Tier::Explicit(slots) => ShardDepth::Slots(slots.try_into().unwrap()),
+        })
     })
 }
 
@@ -284,23 +242,16 @@ static CHAIN_FLOOR: std::sync::OnceLock<Option<ChainFloor>> = std::sync::OnceLoc
 
 /// Env tier of the chain-floor knob: `None` = unset (the config tier
 /// applies), `Some(floor)` = explicitly pinned (shadows the config tier).
-/// Values: unset = fall through; `"1"`/empty = the `ChainFloor::Default`
-/// tier; `"0"` = `ChainFloor::Off`; a decimal `>= 2` = that explicit slot
-/// count (the tier A/B caliber; `1` stays boolean so the bool reading
-/// cannot silently become a one-slot floor).
+/// Values: `"1"` = the `ChainFloor::Default` tier; `"0"` = `ChainFloor::Off`;
+/// a decimal `>= 2` = that explicit slot count (the tier A/B caliber; `1`
+/// stays boolean so the bool reading cannot silently become a one-slot floor).
 pub(crate) fn chain_floor_env() -> Option<ChainFloor> {
-    *CHAIN_FLOOR.get_or_init(|| match std::env::var("YOUPIPE_CHAIN_FLOOR") {
-        Ok(v) if v == "1" || v.is_empty() => Some(ChainFloor::Default),
-        Ok(v) if v == "0" => Some(ChainFloor::Off),
-        Ok(other) => match other.parse::<usize>() {
-            Ok(n) if n >= 2 => Some(ChainFloor::Slots(std::num::NonZeroUsize::new(n).unwrap())),
-            _ => panic!(
-                "YOUPIPE_CHAIN_FLOOR: invalid value {other:?} (leave unset or use \"0\" \"1\", or \
-                 an explicit slot count >= 2)"
-            ),
-        },
-        // Unset = fall through to the config tier (see `resolve_knob`).
-        Err(_) => None,
+    *CHAIN_FLOOR.get_or_init(|| {
+        knob::tier_knob("YOUPIPE_CHAIN_FLOOR").map(|tier| match tier {
+            knob::Tier::Off => ChainFloor::Off,
+            knob::Tier::On => ChainFloor::Default,
+            knob::Tier::Explicit(slots) => ChainFloor::Slots(slots.try_into().unwrap()),
+        })
     })
 }
 
@@ -321,16 +272,7 @@ static SPIN_ANCHOR_US: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
 /// Max pre-anchor spin window in µs; 0 = the anchor is a plain blocking
 /// recv (knob off, every `AnchorSpin` inert).
 pub(crate) fn spin_anchor_us() -> u32 {
-    *SPIN_ANCHOR_US.get_or_init(|| match std::env::var("YOUPIPE_SPIN_ANCHOR") {
-        Ok(v) if v == "0" || v.is_empty() => 0,
-        Ok(other) => other.parse().unwrap_or_else(|_| {
-            panic!(
-                "YOUPIPE_SPIN_ANCHOR: invalid value {other:?} (leave unset or use \"0\" or a spin \
-                 window in µs, e.g. \"10\")"
-            )
-        }),
-        Err(_) => 0,
-    })
+    *SPIN_ANCHOR_US.get_or_init(|| knob::u32_knob("YOUPIPE_SPIN_ANCHOR", 0))
 }
 
 // `YOUPIPE_FWD_BATCH`: the fence forwarder's released batches go out through
@@ -348,15 +290,7 @@ pub(crate) fn spin_anchor_us() -> u32 {
 static FWD_BATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 pub(crate) fn fwd_batch_enabled() -> bool {
-    *FWD_BATCH.get_or_init(|| match std::env::var("YOUPIPE_FWD_BATCH") {
-        Ok(v) if v == "1" || v.is_empty() => true,
-        Ok(v) if v == "0" => false,
-        Ok(other) => {
-            panic!("YOUPIPE_FWD_BATCH: invalid value {other:?} (leave unset or use \"0\"/\"1\")")
-        },
-        // Unset = the default-on policy (see the knob comment above).
-        Err(_) => true,
-    })
+    *FWD_BATCH.get_or_init(|| knob::bool_knob("YOUPIPE_FWD_BATCH", true))
 }
 
 // `YOUPIPE_STREAM_TX_BATCH` batches the sync stage/expand workers' output
@@ -371,15 +305,7 @@ pub(crate) fn fwd_batch_enabled() -> bool {
 static STREAM_TX_BATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 pub(crate) fn stream_tx_batch() -> bool {
-    *STREAM_TX_BATCH.get_or_init(|| match std::env::var("YOUPIPE_STREAM_TX_BATCH") {
-        Ok(v) if v == "1" || v.is_empty() => true,
-        Ok(v) if v == "0" => false,
-        Ok(other) => panic!(
-            "YOUPIPE_STREAM_TX_BATCH: invalid value {other:?} (leave unset or use \"0\"/\"1\")"
-        ),
-        // Unset = the default-on policy (see the knob comment above).
-        Err(_) => true,
-    })
+    *STREAM_TX_BATCH.get_or_init(|| knob::bool_knob("YOUPIPE_STREAM_TX_BATCH", true))
 }
 
 // `YOUPIPE_ASYNC_TX_BATCH` refines `YOUPIPE_STREAM_TX_BATCH`'s async-tail
@@ -405,18 +331,18 @@ static ASYNC_TX_BATCH: std::sync::OnceLock<Option<AsyncTxGate>> = std::sync::Onc
 
 /// Env tier of the async-tail tx-batch gate: `None` = unset (the config
 /// tier applies), `Some(gate)` = explicitly pinned (shadows the config
-/// tier). Explicit values: `Some(Full)` = "1", `Some(Off)` = "0",
-/// `Some(MixedOnly)` = empty; anything else panics at first use.
+/// tier). Explicit values: `"1"` = `Full`, `"0"` = `Off`.
 pub(crate) fn async_tx_gate_env() -> Option<AsyncTxGate> {
-    *ASYNC_TX_BATCH.get_or_init(|| match std::env::var("YOUPIPE_ASYNC_TX_BATCH") {
-        Ok(v) if v == "1" => Some(AsyncTxGate::Full),
-        Ok(v) if v == "0" => Some(AsyncTxGate::Off),
-        Ok(v) if v.is_empty() => Some(AsyncTxGate::MixedOnly),
-        Ok(other) => panic!(
-            "YOUPIPE_ASYNC_TX_BATCH: invalid value {other:?} (leave unset or use \"0\"/\"1\")"
-        ),
-        // Unset = fall through to the config tier (see `resolve_knob`).
-        Err(_) => None,
+    *ASYNC_TX_BATCH.get_or_init(|| {
+        knob::spell_knob(
+            "YOUPIPE_ASYNC_TX_BATCH",
+            None,
+            &[
+                ("0", Some(AsyncTxGate::Off)),
+                ("1", Some(AsyncTxGate::Full)),
+            ],
+            "\"0\"/\"1\"",
+        )
     })
 }
 
@@ -443,9 +369,10 @@ pub(crate) fn async_tx_gate_env() -> Option<AsyncTxGate> {
 // flat — the driver's flush-before-park keeps staging from delaying first
 // delivery; readings in docs benchmarks/graph.md). Values: unset = on with
 // the default batch cap; "0" = the per-item deliveries; "1" = on with the
-// default cap; "N" (>= 2) = on with batch cap N (the driver's in-flight
-// bound caps the batch anyway). Runtime knob so A/B benches compare the
-// same binary.
+// default cap; "N" (2..=4096) = on with batch cap N (the driver's in-flight
+// bound caps the batch anyway; the clamp matches the sibling batch knobs, so
+// a typo cannot size every driver's staging buffers in the gigabytes).
+// Runtime knob so A/B benches compare the same binary.
 // `YOUPIPE_ASYNC_CLAIM_BATCH` (todo #50 site (a)) batches the M:N async
 // drivers' INTAKE claims: `drive_inner`'s refill loop claims up to `cap`
 // items out of the stage's mixed ring with ONE MPMC `head` CAS per run
@@ -480,19 +407,8 @@ static ASYNC_CLAIM_BATCH: std::sync::OnceLock<usize> = std::sync::OnceLock::new(
 
 /// Batch cap for the async drivers' intake claims; 0 = per-item claims.
 pub(crate) fn async_claim_batch_cap() -> usize {
-    *ASYNC_CLAIM_BATCH.get_or_init(|| match std::env::var("YOUPIPE_ASYNC_CLAIM_BATCH") {
-        Ok(v) if v == "1" || v.is_empty() => DEFAULT_BATCH_RECV_CAP,
-        Ok(v) if v == "0" => 0,
-        Ok(v) => match v.parse::<usize>() {
-            Ok(n) if (2..=4096).contains(&n) => n,
-            _ => panic!(
-                "YOUPIPE_ASYNC_CLAIM_BATCH: invalid value {v:?} (leave unset, or use \
-                 \"0\"/\"1\"/a cap in 2..=4096)"
-            ),
-        },
-        // Unset = the default policy (see the knob comment above).
-        Err(_) => DEFAULT_BATCH_RECV_CAP,
-    })
+    *ASYNC_CLAIM_BATCH
+        .get_or_init(|| knob::cap_knob("YOUPIPE_ASYNC_CLAIM_BATCH", DEFAULT_BATCH_RECV_CAP))
 }
 
 // `YOUPIPE_ASYNC_DRAIN_BATCH` (todo #50 site (b)) batches the ASYNC
@@ -517,38 +433,16 @@ static ASYNC_DRAIN_BATCH: std::sync::OnceLock<usize> = std::sync::OnceLock::new(
 /// Batch cap for the async terminal collectors' burst drain; 0 = per-item.
 #[cfg(feature = "tokio-runtime")]
 pub(crate) fn async_drain_batch_cap() -> usize {
-    *ASYNC_DRAIN_BATCH.get_or_init(|| match std::env::var("YOUPIPE_ASYNC_DRAIN_BATCH") {
-        Ok(v) if v == "1" || v.is_empty() => DEFAULT_BATCH_RECV_CAP,
-        Ok(v) if v == "0" => 0,
-        Ok(v) => match v.parse::<usize>() {
-            Ok(n) if (2..=4096).contains(&n) => n,
-            _ => panic!(
-                "YOUPIPE_ASYNC_DRAIN_BATCH: invalid value {v:?} (leave unset, or use \
-                 \"0\"/\"1\"/a cap in 2..=4096)"
-            ),
-        },
-        // Unset = the default policy (see the knob comment above).
-        Err(_) => 0,
-    })
+    // Default-off: unset reads 0, `"1"` reads the standard batch cap.
+    *ASYNC_DRAIN_BATCH.get_or_init(|| knob::cap_knob("YOUPIPE_ASYNC_DRAIN_BATCH", 0))
 }
 
 static ASYNC_OUTLET_BATCH: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 
 /// Batch cap for the async outlet delivery; 0 = per-item deliveries.
 pub(crate) fn async_outlet_batch_cap() -> usize {
-    *ASYNC_OUTLET_BATCH.get_or_init(|| match std::env::var("YOUPIPE_ASYNC_OUTLET_BATCH") {
-        Ok(v) if v == "1" || v.is_empty() => DEFAULT_BATCH_RECV_CAP,
-        Ok(v) if v == "0" => 0,
-        Ok(v) => match v.parse::<usize>() {
-            Ok(n) if n >= 2 => n,
-            _ => panic!(
-                "YOUPIPE_ASYNC_OUTLET_BATCH: invalid value {v:?} (leave unset, or use \
-                 \"0\"/\"1\"/a batch cap >= 2)"
-            ),
-        },
-        // Unset = the default-on policy (see the knob comment above).
-        Err(_) => DEFAULT_BATCH_RECV_CAP,
-    })
+    *ASYNC_OUTLET_BATCH
+        .get_or_init(|| knob::cap_knob("YOUPIPE_ASYNC_OUTLET_BATCH", DEFAULT_BATCH_RECV_CAP))
 }
 
 // `YOUPIPE_CLAIM_SCALE` (todo #34): backlog-scaled claim shares for the
@@ -588,17 +482,7 @@ pub(crate) fn async_outlet_batch_cap() -> usize {
 static CLAIM_SCALE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 pub(crate) fn claim_scale_enabled() -> bool {
-    *CLAIM_SCALE.get_or_init(|| match std::env::var("YOUPIPE_CLAIM_SCALE") {
-        Ok(v) if v == "1" => true,
-        Ok(v) if v == "0" || v.is_empty() => false,
-        Ok(other) => {
-            panic!("YOUPIPE_CLAIM_SCALE: invalid value {other:?} (leave unset or use \"0\"/\"1\")")
-        },
-        // Unset = the default-on policy, async-fed faces only (the scope
-        // predicates live in the stream engine's `ClaimKnobs::resolve` and
-        // the graph engine's `exec::claim_knobs`).
-        Err(_) => true,
-    })
+    *CLAIM_SCALE.get_or_init(|| knob::bool_knob("YOUPIPE_CLAIM_SCALE", true))
 }
 
 // Worker-side batch burst helpers (todo #1 residual (d)); crate-internal.

@@ -273,9 +273,9 @@ impl ComputePool {
 /// docs before arming this outside a tight loop. Nesting is refcounted:
 /// armed until the last guard drops. Orthogonal to the other spin controls,
 /// silently and with the same precedence both ways: an explicit
-/// `YOUPIPE_SPIN_ROUNDS` (any value, even malformed) pins the ladder and the
-/// declaration stays disarmed; `YOUPIPE_POOL_SPIN_BUDGET` already arms the
-/// same machinery and the declaration is a no-op.
+/// `YOUPIPE_SPIN_ROUNDS` pins the ladder and the declaration stays disarmed;
+/// `YOUPIPE_POOL_SPIN_BUDGET` already arms the same machinery and the
+/// declaration is a no-op.
 #[must_use = "the hint is armed by holding the guard; dropping it disarms"]
 pub struct KeepWarm {
     /// A pool handle (cheap clone): keeps the pool alive like any handle, so

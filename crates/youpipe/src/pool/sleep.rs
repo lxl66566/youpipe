@@ -13,6 +13,7 @@ use std::{
 use youpipe_sys::{AtomicUsize, CachePadded, Condvar, Mutex, Ordering, fence, thread_yield};
 
 use super::{latch::CoreLatch, sleep_mask::SleepMask};
+use crate::knob;
 
 // ── Packed counter layout ──
 
@@ -312,21 +313,10 @@ impl IdleTuning {
     fn from_env() -> Self {
         static TUNING: OnceLock<IdleTuning> = OnceLock::new();
         *TUNING.get_or_init(|| Self {
-            spin: env_rounds("YOUPIPE_SPIN_ROUNDS", ROUNDS_SPIN),
-            yield_rounds: env_rounds("YOUPIPE_YIELD_ROUNDS", ROUNDS_YIELD),
+            spin: knob::u32_knob("YOUPIPE_SPIN_ROUNDS", ROUNDS_SPIN),
+            yield_rounds: knob::u32_knob("YOUPIPE_YIELD_ROUNDS", ROUNDS_YIELD),
         })
     }
-}
-
-fn env_rounds(key: &str, default: u32) -> u32 {
-    parse_rounds(std::env::var(key).ok().as_deref(), default)
-}
-
-/// Parse an optional override value; missing or malformed falls back to the
-/// tuned default (a malformed value must not silently zero a backoff
-/// window).
-fn parse_rounds(raw: Option<&str>, default: u32) -> u32 {
-    raw.and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
 // ── Adaptive idle-spin budget knob (`YOUPIPE_POOL_SPIN_BUDGET`) ──
@@ -345,17 +335,15 @@ static POOL_SPIN_BUDGET: OnceLock<u32> = OnceLock::new();
 /// (the busy-spin ladder runs as-is). Runtime knob so A/B benches compare
 /// the same binary.
 ///
-/// Grammar: unset/`"0"` = off; `"1"` = on at [`DEFAULT_POOL_SPIN_BUDGET_US`]
-/// (a boolean stays boolean — `"1"` must never parse as a 1 µs window); a
-/// decimal µs value >= 2 = on at that explicit window; anything else panics
-/// with the grammar (a typo must not silently mis-arm the knob). An empty
-/// value reads as unset (the default is off).
+/// Grammar: `"1"` = on at [`DEFAULT_POOL_SPIN_BUDGET_US`] (a boolean stays
+/// boolean — `"1"` must never parse as a 1 µs window); a decimal `>= 2` = on
+/// at that explicit window. Parsed through [`knob::tier_of`].
 ///
-/// Precedence: an explicit `YOUPIPE_SPIN_ROUNDS` (present at all, even
-/// malformed) pins the busy-spin phase and silently disarms the window —
-/// an operator who pinned the spin phase (especially `=0`, "park fast")
-/// must not get spinning re-introduced by a second knob. The two knobs
-/// cannot compose; documented, silent, no panic.
+/// Precedence: an explicitly-set `YOUPIPE_SPIN_ROUNDS` pins the busy-spin
+/// phase and silently disarms the window — an operator who pinned the spin
+/// phase (especially `=0`, "park fast") must not get spinning re-introduced
+/// by a second knob. The two knobs cannot compose; documented, silent, no
+/// panic.
 pub(crate) fn pool_spin_budget_us() -> u32 {
     #[cfg(test)]
     {
@@ -366,19 +354,19 @@ pub(crate) fn pool_spin_budget_us() -> u32 {
     }
     *POOL_SPIN_BUDGET.get_or_init(|| {
         resolve_pool_spin_budget(
-            std::env::var("YOUPIPE_POOL_SPIN_BUDGET").ok().as_deref(),
+            knob::raw("YOUPIPE_POOL_SPIN_BUDGET").as_deref(),
             spin_rounds_pinned(),
         )
     })
 }
 
 /// Whether an explicit `YOUPIPE_SPIN_ROUNDS` pins the busy-spin ladder
-/// (present at all, even malformed). Cached: the same precedence input
+/// (present at all). Cached: the same precedence input
 /// `pool_spin_budget_us` applies, re-used per idle episode by the keep-warm
 /// declaration below — one guarded load, never on the per-round path.
 pub(crate) fn spin_rounds_pinned() -> bool {
     static PINNED: OnceLock<bool> = OnceLock::new();
-    *PINNED.get_or_init(|| std::env::var("YOUPIPE_SPIN_ROUNDS").is_ok())
+    *PINNED.get_or_init(|| knob::is_set("YOUPIPE_SPIN_ROUNDS"))
 }
 
 // ── Caller-declared keep-warm window (`ComputePool::keep_warm`, todo #40) ──
@@ -412,17 +400,10 @@ pub(crate) fn resolve_keep_warm_window(
 /// Pure resolver (env text in, max window out; 0 = off) so the grammar and
 /// the precedence rule are unit-testable without mutating the process env.
 fn resolve_pool_spin_budget(budget_raw: Option<&str>, spin_rounds_pinned: bool) -> u32 {
-    let max_us = match budget_raw {
-        None => 0,
-        Some(v) if v == "0" || v.is_empty() => 0,
-        Some("1") => DEFAULT_POOL_SPIN_BUDGET_US,
-        Some(other) => match other.parse::<u32>() {
-            Ok(n) if n >= 2 => n,
-            _ => panic!(
-                "YOUPIPE_POOL_SPIN_BUDGET: invalid value {other:?} (leave unset or use \"0\" \
-                 \"1\", or an explicit spin window in µs >= 2)"
-            ),
-        },
+    let max_us = match knob::tier_of("YOUPIPE_POOL_SPIN_BUDGET", budget_raw) {
+        None | Some(knob::Tier::Off) => 0,
+        Some(knob::Tier::On) => DEFAULT_POOL_SPIN_BUDGET_US,
+        Some(knob::Tier::Explicit(us)) => u32::try_from(us).unwrap(),
     };
     // Explicit `YOUPIPE_SPIN_ROUNDS` presence pins the busy-spin phase: the
     // adaptive window must not reintroduce spinning behind the pin.
@@ -719,19 +700,6 @@ impl IdleState {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Missing, malformed, and out-of-range overrides must all fall back to
-    /// the tuned default — a typo in `YOUPIPE_SPIN_ROUNDS` must not silently
-    /// zero (or blow up) the backoff window.
-    #[test]
-    fn parse_rounds_falls_back_to_default() {
-        assert_eq!(parse_rounds(None, 32), 32);
-        assert_eq!(parse_rounds(Some(""), 32), 32);
-        assert_eq!(parse_rounds(Some("not-a-number"), 32), 32);
-        assert_eq!(parse_rounds(Some("-1"), 32), 32);
-        assert_eq!(parse_rounds(Some("128"), 32), 128);
-        assert_eq!(parse_rounds(Some("0"), 32), 0);
-    }
 
     #[test]
     fn sleepy_round_is_spin_plus_yield() {
