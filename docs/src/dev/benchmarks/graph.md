@@ -1,6 +1,38 @@
 # Graph Engine Benchmarks
 
-**Default-policy changes after these tables.** Rows recorded before 2026-12-09 were measured with fresh per-run edge rings; `YOUPIPE_GRAPH_RING_CACHE` is default-on since then (~2 µs/run of reuse, "Per-run graph ring recycling: landed default-on" below). Only the assembly-only ids and the @1K rows resolve that mass (−1…−4 %), @100K is inert. The streaming arms below 16K items also predate the input-size-aware stage division recorded in [streaming.md](streaming.md) "Input-size-aware worker division". The historical numbers stay as recorded; see [README](README.md#default-policy-changes-after-these-tables).
+**Default-policy changes after these tables.** Rows recorded before 2026-12-09 were measured with fresh per-run edge rings; `YOUPIPE_GRAPH_RING_CACHE` is default-on since then (~2 µs/run of reuse, "Per-run graph ring recycling: landed default-on" below). Only the assembly-only ids and the @1K rows resolve that mass (−1…−4 %), @100K is inert. The streaming arms below 16K items also predate the input-size-aware stage division recorded in [streaming.md](streaming.md) "Input-size-aware worker division". The historical numbers stay as recorded; the ids the 2026-12-09 changes land on are re-recorded under today's defaults in "Current posture" below. See [README](README.md#default-policy-changes-after-these-tables).
+
+## Current posture (2026-12-09 defaults)
+
+Quick-tier re-record on tree `f57afe5` (`perf/bench-suite/bench-full.sh --stage youpipe`: `--precision 5 --min-samples 8 --max-time 2s`, unpinned on the 32-core box, median of three interleaved draws of one session). Smoke-grade reads of today's defaults, not verdicts, and not comparable to any table below (different tree, budget and session) nor across sessions. Cells this budget does not resolve are marked instead of numbered.
+
+The table covers what the two graph-side default changes reach: the per-run edge-ring recycling (every @1K graph id and the assembly pair) and the async-fed edge-ring rule (every async graph id, both anchors). The graph engine does not take the stream engine's input-size-aware worker division — that cap lives in the stream builder — so the graph rows are untouched by the third 2026-12-09 default; the `chain_*` stream arms are the mirror image of it.
+
+| id | @1K | @100K |
+| -- | --- | ----- |
+| `assembly_empty_graph/0` | 43.4 µs | — |
+| `assembly_one_graph/1` | 44.7 µs | — |
+| `chain_cpu` (graph arm) | 143.6 µs | 9.01 ms |
+| `chain_cheap` (graph arm) | 143.7 µs | 8.93 ms |
+| `chain_cpu` (stream arm, same 2-stage chain) | 34.9 µs | 8.72 ms |
+| `diamond_cpu_graph` | 140.7 µs | 10.44 ms |
+| `diamond_cheap_graph` | 136.3 µs | 10.75 ms |
+| `fanin_cheap_graph` | 457 µs | 42.92 ms |
+| `chain_async_cpu_graph` | 214 µs | 17.87 ms |
+| `chain_async_cheap_graph` | 207 µs | 18.40 ms |
+| `fanin_async_cpu_graph` | 368 µs | 51.56 ms |
+| `fanin_async_cheap_graph` | 372 µs | 52.32 ms |
+| `fanout_async_cpu_graph` | 280 µs | 24.87 ms |
+| `fanout_async_cheap_graph` | 278 µs | 25.17 ms |
+| `fanin_async8_cpu_graph` | unresolved (row floor) | 211.0 ms |
+| `fanin_async8_cheap_graph` | unresolved (row floor) | 211.1 ms |
+
+Readings, against the landing records rather than against the historical tables:
+
+- Ring recycling: the assembly pair reads 43.4 / 44.7 µs against the landing run's own 45.4 / 48.3 µs candidate draws, i.e. 4–8 % apart on a row the section records as 1–2 % in-session: that is placement, not the lever. The @100K cells stay inert by mechanism (~2 µs/run ≈ ≤0.03 % of an 8.7–208 ms row).
+- The division is stream-only, and the `chain_*` pair shows it directly: the graph arm is `source → node → node → sink` and the stream arm is the identical two-stage closure chain, and at 1K the stream arm reads 34.9 µs while the graph arm reads 143.6 µs. The graph arm's @1K mass is the assembly (~43 µs) plus the pool's dispatch and close-cascade wake tail the attribution above leaves outside `graph/`, not per-item work.
+- The async-fed edge rule reproduces its gate: `fanin_async_*` 368 / 372 µs and `chain_async_*` 207 / 214 µs at 1K against the pre-rule 444–453 / 242–245 µs (−13…−19 %, the recorded band). The deep fan-in pair's @1K cells are that family's own floor — its draws read 2.06 / 2.11 ms, and its same-binary placebo reads +23 % — while its @100K cells are the rule's deliberate split floor, so the pair carries no number at 1K.
+- The sync @100K cells are inert to both changes and stay in their bands (`chain_cpu` 9.01 ms, `diamond_cpu` 10.44 ms, `fanin_cheap` 42.92 ms).
 
 ## Graph-engine DAG shapes (`graph_shapes`, 2026-10-22)
 

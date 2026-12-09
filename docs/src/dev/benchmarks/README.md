@@ -6,12 +6,16 @@ Caliber note: comparisons against rayon borrow the input on both sides (`pipe_re
 
 ## Default-policy changes after these tables
 
-Every table in this directory is a snapshot of the tree it was measured on. Two defaults changed after most of them were recorded, so do not read their absolute wall clocks as today's default:
+Every table in this directory is a snapshot of the tree it was measured on. Four defaults changed after most of them were recorded, so do not read their absolute wall clocks as today's default:
 
 - **Input-size-aware stage division (2026-12-09).** An unpinned sync/expand stage now gets `min(equal split of the pool, ceil(n / 512))` workers, so the equal-split topology these tables measured no longer occurs for `n` below `512 × pool threads` (16K at the default 32-core pool): the 1K tier moved −65…−86 %, 10K −12…−34 %, @100K is cap-inert. Tables measured earlier keep their pre-cap numbers; the mechanism and A/B are recorded in [streaming.md](streaming.md) "Input-size-aware worker division" and [dev/streaming.md](../streaming.md) "Default division: one worker per 512 items".
 - **Graph per-run edge ring recycling (2026-12-09).** `YOUPIPE_GRAPH_RING_CACHE` is default-on (`handoff::graph_ring_recycle_enabled`), so a graph run reuses its 3 edge rings (~2 µs/run). Only the assembly-only ids and the @1K graph rows can resolve it; @100K is inert. [graph.md](graph.md) "Per-run graph ring recycling: landed default-on".
+- **Process-wide async runtime recycling (2026-12-09).** An anonymous `run()` no longer builds and drops a tokio runtime; the cache removes ~810 µs from every small async row (−90 % at 1K, −10…−17 % at 100K). Moves the `sharded_term_async` rows and any async terminal row; sync streaming is untouched. [streaming.md](streaming.md) "Default async runtime recycling".
+- **Graph async-fed edge rings (2026-12-09).** An edge into an async consumer carries 8 × that node's resolved in-flight bound, split across its in-edges, while sync consumers keep `buffer_size`. Moves every async graph row (−13…−19 % at 1K, −1.5…−4.8 % at 100K); the sync graph rows are inert. [graph.md](graph.md) "Async-fed edge rings: landed per node".
 
 The same window also landed changes that no table here is affected by: the unified `YOUPIPE_*` knob grammar (empty = default, malformed = panic; [tuning](../../advanced/tuning.md#knob-grammar)), empty-batch terminals skipping pool resolution ([core-types.md](../core-types.md) "Empty batches — the terminal prologue"), the `perrun_setup` caliber that re-reads the streaming setup table ([streaming.md](streaming.md) "Committed caliber"), and `s.pipe_range` ([sync-fused.md](sync-fused.md) "Scoped twin").
+
+Today's defaults are re-recorded on tree `f57afe5` at the quick tier in each topic page's "Current posture (2026-12-09 defaults)" table ([streaming.md](streaming.md), [graph.md](graph.md), [sync-fused.md](sync-fused.md)). Those tables are smoke-grade and not comparable to the historical ones, here or in the topic pages.
 
 ## Harness
 
@@ -26,6 +30,7 @@ What the migration changes for a daily run:
 - Same-workload variant A/Bs (`sync_fuse` `split` vs `merged`, `graph_shapes` `graph` vs `stream`, `sharded_term` `sharded` vs `shared`) are registered as in-process interleaved `ab_pair`s: both arms run in one process on shared input, alternating order, with layout copies and fresh-process confirmation draws. `.with_arm_names` makes the report name the implementations instead of `candidate`/`baseline`, and each arm also reports as a solo row. This replaces the old `bench_ab.sh -E` same-binary env A/B for those families.
 - Cross-build A/B uses the built-in replay interleave: `cargo bench -p youpipe --bench <target> -- --compare latest`. The baseline executable is re-spawned from the history cache, so no worktree and no `CRITERION_HOME` bookkeeping is needed. A runtime-knob A/B against a stored run uses `--worker-env` and folds the knob into the resume identity with `--track-env`:
   `YOUPIPE_SHARDED_TERM_ASYNC=0 cargo bench ... ` then `cargo bench ... -- --track-env YOUPIPE_SHARDED_TERM_ASYNC --compare latest --worker-env YOUPIPE_SHARDED_TERM_ASYNC=1`. Without `--track-env` a result measured under one value resumes silently under the other.
+- `latest` resolves per workspace, not per bench target: it is the newest completed run of any target, so a filtered run followed by `--compare latest` pairs against whatever target ran last (and renders as all-`added`/all-`removed` rows). `--log` lists the recorded runs with their fingerprints — pass the target's own prefix (`--compare <fp-prefix>`) for a per-target A/B.
 - A `regressed` verdict exits 1, so `--compare latest --json report.json --quiet` is a CI gate; `--no-fail-on-regressed` keeps the verdicts but exits 0 (the quick tier uses it: smoke-grade pair verdicts must not gate a release).
 
 ## Suite budget

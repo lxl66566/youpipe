@@ -1,5 +1,34 @@
 # Fused and Sync Benchmarks vs rayon
 
+## Current posture (2026-12-09 defaults)
+
+The fused-engine tables on this page are untouched by the 2026-12-09 default changes: the fused path runs no stage populations and no handoff channels, so neither the input-size-aware stage division nor the async runtime recycling reaches it. The one affected family here is `sync_fuse`, whose `split` and `merged` arms both build a streaming topology (`with_cancel` declines fusion). It is re-recorded below; nothing else on this page needed a new draw.
+
+Quick-tier re-record on tree `f57afe5` (`perf/bench-suite/bench-full.sh --stage youpipe`: `--precision 5 --min-samples 8 --max-time 2s`, unpinned on the 32-core box, median of three interleaved draws of one session). Smoke-grade reads of today's defaults, not verdicts, and not comparable to the 2026-09-29 table below (different tree, budget and session) nor across sessions. A cell no draw resolves is marked instead of numbered.
+
+| id | @1K | @10K | @100K |
+| -- | --- | ---- | ----- |
+| `sync_fuse/cancel_pair_cpu/split` | 34.2 µs | 916 µs | 9.29 ms |
+| `sync_fuse/cancel_pair_cpu/merged` | 25.8 µs | 855 µs | 12.40 ms |
+| `sync_fuse/cancel_pair_cheap/split` | 34.8 µs | 931 µs | 9.26 ms |
+| `sync_fuse/cancel_pair_cheap/merged` | 22.9 µs | 882 µs | 11.80 ms |
+| `sync_fuse/cancel_quad_cpu/split` | 47.8 µs | 610 µs | 5.58 ms |
+| `sync_fuse/cancel_quad_cpu/merged` | 26.6 µs | 922 µs | 12.33 ms |
+| `sync_fuse/fence_pair_cpu/split` | 45.2 µs | 729 µs | 6.44 ms |
+| `sync_fuse/fence_pair_cpu/merged` | 35.7 µs | 927 µs | 8.86 ms |
+| `sync_fuse/fence_pair_cheap/split` | 43.5 µs | 716 µs | 6.32 ms |
+| `sync_fuse/fence_pair_cheap/merged` | 38.9 µs | 955 µs | 8.84 ms |
+| `sync_fuse/async_pair_cpu/split` | 88.2 µs | 2.29 ms | 18.42 ms |
+| `sync_fuse/async_pair_cpu/merged` | 88.0 µs | 1.51 ms | 15.91 ms |
+| `sync_fuse/fence_infra` | 38.0 µs | 979 µs | 9.04 ms |
+
+Readings:
+
+- The 1K tier reverses the split/merged ordering the 2026-09-29 table recorded: `merged` leads on every sync shape here (`cancel_pair_cpu` 25.8 vs 34.2 µs, cheap twin 22.9 vs 34.8, `fence_pair_cpu` 35.7 vs 45.2) where that table read `split` ahead (279 vs 317 µs). Under the division both arms run two workers per stage at 1K, so the split arm's second population buys no parallelism — it only adds a channel hop. The @100K steady state keeps `split` first on the same shapes.
+- @100K the division is arithmetic-inert; these cells carry the streaming data plane's steady state (`cancel_pair_cpu/split` 9.29 ms against the historical 24.6 ms). That difference belongs to the delivery-side defaults landed since 2026-09 (tx batching, the sharded+batch pair, the forwarder batch) — the division cannot be part of it above 16K items.
+- `async_pair_cpu` is the async-tail family: both arms read ~88 µs at 1K, where the tail's fixed cost dominates, and its @10K/@100K cells carry the convoy pathology's draw band rather than a division effect.
+- The empty-batch terminal prologue (terminals returning without an exec pool on `n == 0`) has no bench row at any tier; it is pinned by `tests/empty_batch_pool.rs` and changes no number above.
+
 ## CPU-heavy `pipe_ref()` vs rayon (`sync_cpu_heavy`, 100 iters/item, borrowed input)
 
 | Size | youpipe | rayon   |

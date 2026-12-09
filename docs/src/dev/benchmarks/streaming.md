@@ -1,15 +1,62 @@
 # Streaming Benchmarks
 
-**Default-policy changes after these tables.** Every table recorded before 2026-12-09 was measured on the pre-cap stage division (an unpinned sync/expand stage got its full equal split of the pool at any `n`). The division is input-size aware since then (`min(equal split, ceil(n / 512))`, "Input-size-aware worker division" below), so cells below 16K items no longer reproduce — the 1K tier moved −65…−86 %, 10K −12…−34 %, @100K is cap-inert. The historical numbers stay as recorded. See [README](README.md#default-policy-changes-after-these-tables) for the other changes in that window and their recorded entries.
+**Default-policy changes after these tables.** Every table recorded before 2026-12-09 was measured on the pre-cap stage division (an unpinned sync/expand stage got its full equal split of the pool at any `n`). The division is input-size aware since then (`min(equal split, ceil(n / 512))`, "Input-size-aware worker division" below), so cells below 16K items no longer reproduce — the 1K tier moved −65…−86 %, 10K −12…−34 %, @100K is cap-inert. The historical numbers stay as recorded. The shapes those changes land on are re-recorded under today's defaults in "Current posture" below. See [README](README.md#default-policy-changes-after-these-tables) for the other changes in that window and their recorded entries.
 
-## Mixed load: `stream()` vs `tokio::spawn_blocking` (`mixed_load`)
+## Current posture (2026-12-09 defaults)
+
+Quick-tier re-record on tree `f57afe5` (`perf/bench-suite/bench-full.sh --stage youpipe`: `--precision 5 --min-samples 8 --max-time 2s`, unpinned on the 32-core box, median of three interleaved draws of one session). These are smoke-grade reads of today's default worker division, not verdicts, and they are not comparable to any table on this page (different tree, budget and session) nor across sessions. A cell that no draw resolves is marked instead of numbered.
+
+Every row below is a streaming topology, so every one carries the input-size-aware division; the `sharded_term_async` rows additionally carry the process-wide async runtime recycling. Arm: `sharded`, today's default terminal. The second arm (`shared`, `YOUPIPE_SHARDED_TERM=0`) reads 28.8 µs / 1.20 ms / 19.25 ms on `single_unordered_cheap` — which arm wins is a verdict question, not part of this snapshot. The pass ran the whole youpipe grid (including `channel_bench`, pinned to `CHANNEL_CPUS` = 1,2); the families no 2026-12-09 default reaches are not tabulated here.
+
+| id (arm) | @1K | @10K | @100K |
+| -------- | --- | ---- | ----- |
+| `sharded_term/single_unordered_cheap` (sharded) | 25.4 µs | 942 µs | 12.15 ms |
+| `sharded_term/single_unordered_cpu` (sharded) | 25.2 µs | 936 µs | 12.12 ms |
+| `sharded_term/single_ordered_cpu` (sharded) | 27.9 µs | 987 µs | 12.46 ms |
+| `sharded_term/multi2_cpu` (sharded) | 34.4 µs | 911 µs | 9.01 ms |
+| `sharded_term/multi2_ordered_cpu` (sharded) | 34.9 µs | 926 µs | 9.21 ms |
+| `sharded_term/multi3_cpu` (sharded) | 41.8 µs | 696 µs | 6.56 ms |
+| `sharded_term/workers2_cpu` (sharded, pinned 2 workers) | 23.5 µs | 120 µs | 1.07 ms |
+| `sharded_term/expand_cheap` (sharded) | 34.1 µs | 1.27 ms | 12.55 ms |
+| `sharded_term/expand_f4_cheap` (sharded) | 30.9 µs | 2.35 ms | 22.29 ms |
+| `sharded_term/expand_ordered` (sharded) | 63.8 µs | 1.15 ms | 12.56 ms |
+| `stream_pipeline/with_fence` | 38.1 µs | 998 µs | 8.99 ms |
+| `sharded_term_async/async1_cheap` | 89.2 µs | 1.42 ms | 16.01 ms |
+| `sharded_term_async/async1_cpu` | 88.2 µs | 1.47 ms | 16.42 ms |
+| `sharded_term_async/async1_ordered_cpu` | 88.9 µs | 1.53 ms | 17.06 ms |
+| `sharded_term_async/async0_cheap` (feeder-only control) | bimodal (62–176 µs) | bimodal (1.46–2.30 ms) | 14.16 ms |
+
+Readings, against the landing records rather than against the historical tables:
+
+- The 1K tier reproduces the division landing's `sharded_term` cells within their draw band (`single_unordered_cheap` 25.4 µs vs the recorded 25.24 µs), and the division is what moved it: the same cell read ~200 µs under the equal split. At 1K every stage runs `ceil(1000 / 512) = 2` workers, so the single-stage rows sit ~14 ns/item above the fused pass-through (25.4 vs 11.4 µs on the `mixed_load/youpipe_stream_cpu` control), i.e. what is left of them is channel handoff and worker wake.
+- 10K is the partial band the landing recorded: `single_unordered_cheap` 942 µs against 885.6 µs there, i.e. inside the family's cross-session drift. The division gives 20 workers per stage here, not 31.
+- @100K the division is arithmetic-inert (`ceil(100000 / 512) = 196 > 31`): 12.15 ms on the single-stage cheap shape, the band every previous record of that cell sits in (11.8–12.5 ms).
+- `single_unordered_heavy` / `heavy4` also carry the division (499 µs / 1.96 ms at 1K here) but their 1–4 µs per-item CPU work is the read, not the grant; they stay in "Worker-count curve at a fixed topology" above.
+- The `sharded_term_async` rows are the runtime-recycling posture: `async1_*` @1K reads 88–89 µs, i.e. the ~82 µs engine row plus the recycled runtime's attach, against the ~900 µs per-`run()` build the landing removed (−90 %). The feeder-only control's 1K/10K cells stay bimodal at this budget — one of three draws landed ~2.8× below the other two — so they carry no number.
+- The `mixed_load` youpipe row below is a pre-fusion reading of the full streaming topology: `54c428a` (2026-09-24) fused pure-sync chains and its own A/B read this exact id 310.5 µs → 9.98 µs at 1K, so no default of 2026-12-09 is behind the gap. Today's cells, and the external anchors that rule out environment drift, are in "Mixed load" below.
+
+### Mixed load (`mixed_load`)
+
+The family the next section records, re-recorded at the same budget (three consecutive `--no-resume` draws in one session, per-id median; no row was bimodal, draw spreads 1.8–8.3 %). It sits outside the grid above because its youpipe row is the type-level fused pass-through, not a streaming topology. Bench-binary fingerprint `0b3fe8d3`; the tree differs from `f57afe5` only by docs and a comment in `handoff/mod.rs`.
+
+| id | @1K | @100K |
+| -- | --- | ----- |
+| `mixed_load/youpipe_stream_cpu` (fused pass-through) | 11.35 µs | 79.32 µs |
+| `mixed_load/tokio_spawn_blocking_cpu` | 2.34 ms | 230.8 ms |
+| `mixed_load/rayon_par_iter` | 37.69 µs | 106.1 µs |
+
+The youpipe row measures the fused pure-sync pass (feeder, channels, stage workers and drain skipped) plus the per-execution `src.clone()`, which tourbillon's by-ref setup times in the body while the criterion table's `iter_batched` kept it untimed; the pre-fusion cell in the next section is still 28× above it at 1K and 417× at 100K (100K went 30.45 ms → 139.3 µs at the fusion landing). The two external anchors reproduce the historical table within ~15 %, so the gap sits on the youpipe row alone: the fusion landing, not a default. Timing the clone is the only timed-content change, and it moves today's side the wrong way for a smaller gap.
+
+## Mixed load: `stream()` vs `tokio::spawn_blocking` (`mixed_load`, recorded 2026-09-05, pre-fusion)
+
+Recorded 2026-09-05 (`815e687`, criterion, verdict tier) on the tree before the type-level fused pass-through. The ids, the 1K/100K anchors and the call shape (`stream(v).stage(cpu).run()` on a `warm_clone` input) are the ones the bench still registers; what changed is the engine's execution: at this tree a pure-sync chain paid the full streaming topology. `54c428a` (2026-09-24) executes such chains as one fused pass and read this id 310.5 µs → 9.98 µs at 1K. Today's cells are in "Current posture" "Mixed load" above; do not read this table as the shape the id measures today.
 
 | Size | youpipe stream | spawn_blocking | rayon (CPU-only) |
 | ---- | -------------- | -------------- | ---------------- |
 | 1K   | ~317 µs        | ~2.49 ms       | ~37 µs           |
 | 100K | ~33.1 ms       | ~239 ms        | ~92 µs           |
 
-`StreamPipe` beats `tokio::spawn_blocking` (the design target for mixed CPU/IO) at every size. The margin is widest at smaller sizes, where per-task spawn overhead dominates tokio's cost, and narrows at larger sizes, where channel bandwidth becomes the bottleneck. `rayon::par_iter` is fastest here because this benchmark is pure CPU and rayon's direct fork-join skips channel handoff entirely. All youpipe variants use `warm_clone` (cache-warmed input) for a fair comparison against rayon's warm borrow.
+On this pre-fusion tree `StreamPipe` beats `tokio::spawn_blocking` (the design target for mixed CPU/IO) at every size. The margin is widest at smaller sizes, where per-task spawn overhead dominates tokio's cost, and narrows at larger sizes, where channel bandwidth becomes the bottleneck. `rayon::par_iter` was fastest here because this benchmark is pure CPU and rayon's direct fork-join skips channel handoff entirely; the fused path skips the same topology, and today's cells lead rayon at both anchors (11.35 vs 37.69 µs, 79.32 vs 106.1 µs). All youpipe variants use `warm_clone` (cache-warmed input) for a fair comparison against rayon's warm borrow.
 
 ## Async IO: `.stage_async()` (`io_async`, yielding IO)
 
