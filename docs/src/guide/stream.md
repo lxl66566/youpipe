@@ -73,6 +73,12 @@ aborting the process. `.ordered()` output is identical either way. Add any
 streaming-only feature (a pin, `with_cancel`, a fence…) to opt back into the
 channel topology.
 
+## Borrowing input data
+
+There is no borrowed streaming entry (`stream_ref`): `stream(..)` takes ownership of its items, and every item and stage closure is `Send + 'static` because stages are detached pool jobs (or dedicated OS threads) and `.stage_async` work runs as spawned runtime tasks.
+
+For a chain of only plain `.stage()`s, use [`pipe_ref`](scope.md): such a chain executes on the fused core's pass-through, so `pipe_ref` already is its loan caliber. Chains with fences, expansion, cancellation or async stages take owned items (a `Vec` source is moved in without copying, any other iterator is collected once). The design study of a borrowed streaming entry — why it is a scoped streaming runtime rather than a wrapper, and what `.stage_async` forbids structurally — is in the [developer guide](../dev/design.md).
+
 ## Fences
 
 By default, stages overlap: stage 2 starts consuming as soon as stage 1

@@ -450,6 +450,19 @@ Override per stage when stages differ: a network stage wants ~512, a local
 disk stage ~16 — via
 `stage_async_with(AsyncStageOptions::new().io_concurrency(n), ..)`.
 
+The driver count is a send-density lever, not a machine-sized default. A
+sync-fed async stage wants one driver per worker thread: on a 16-physical/
+32-logical box, cutting 32 drivers to 16 cost the `async1_*` rows +10…+17 %
+@100K while the feeder-fed async-only chain (`async0`, dense sends into the
+one shared terminal ring) gained −50 % @100K; the 1K mode of that chain is a
+per-process lottery that no probed placement or driver count moves. So for a
+channel-bound async-only chain pin `with_async_workers(<physical cores>)` or
+`YOUPIPE_ASYNC_MUX=<physical cores>` (both halve the runtime's CPU-bound
+thread footprint and the terminal-ring senders), and leave the defaults alone
+everywhere else. Readings and the 4-side grid:
+[streaming-forensics](../dev/streaming-forensics.md)
+"`async0_cheap`: driver fan-out vs SMT placement".
+
 ## `buffer_size`: backpressure depth (streaming)
 
 Per-channel capacity between stages, default 256. The effective capacity is

@@ -9,7 +9,7 @@ youpipe has two linear engines — fused `pipe()` for CPU chains and streaming `
 | Balanced CPU map/filter | fused | `pipe(items)` or `pipe_ref(&slice)` |
 | Range input, where the input buffer fill dominates | fused | `pipe_range(0..n)` |
 | Skewed CPU costs (a few slow items) | fused | `pipe(items).with_workload(Workload::Unbalanced)` |
-| Borrow a slice or stack-local data | fused | `pipe_ref(&slice)` / `scope(\|s\| s.pipe(..))` |
+| Borrow a slice or stack-local data | fused | `pipe_ref(&slice)` / `scope(\|s\| s.pipe(..))` — the streaming engine has no borrowed entry, and a `.stage()`-only `stream()` chain runs on this fused core anyway ([why](../dev/design.md)) |
 | Async IO, mixed sync CPU + async IO | streaming | `stream(items).stage(..).stage_async(..)` |
 | Blocking IO in sync stages | streaming | `stream(items).with_compute_pool(ComputePool::new(512))` |
 | Cancellation, fences, 1-to-N, ordered output | streaming | `stream(items).with_cancel(..).fence(..).expand(..).ordered()` |

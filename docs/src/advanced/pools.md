@@ -38,6 +38,10 @@ Async stages have no such division: `io_concurrency` (default 128) is the
 in-flight admission bound, and the driver fan-out is already
 `min(io_concurrency, async_workers)`, so it spawns no per-item tasks and a
 small input needs no cap. Capping it by input size was measured and rejected
+([tuning](tuning.md#io_concurrency-mn-async-fan-out-streaming)). Capping it by
+machine geometry (physical cores on an SMT box) was measured and rejected too:
+the driver count only moves the feeder-fed async-only chain and costs the
+sync-fed async stages ~18 %; pin it per chain instead
 ([tuning](tuning.md#io_concurrency-mn-async-fan-out-streaming)).
 
 ## ComputePool: create once, reuse

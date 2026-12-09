@@ -19,6 +19,11 @@
 //! for w in 1 2 4 8 15 16; do
 //!   taskset -c 1-31 convoy-probe --shape fence --workers $w --runs 12
 //! done
+//!
+//! # async-only geometry cell: worker count and CPU pin are both placement
+//! # inputs; `--async-workers` pins the runtime's worker threads (driver fan-out
+//! # is `min(--io, workers)` unless `YOUPIPE_ASYNC_MUX` fixes the driver count)
+//! taskset -c 0-15 convoy-probe --shape async0 --n 1000 --async-workers 16 --runs 400
 //! ```
 
 use std::{
@@ -157,6 +162,7 @@ struct Cfg {
     chunk: usize,       // fence chunk (0 = Barrier)
     io: usize,          // async io_concurrency
     cpu_workers: usize, // with_compute_workers pin (0 = default)
+    async_workers: usize, // async runtime worker pin (0 = available_parallelism)
     cost_cpu: bool,
     delay_ms: u64,
     threads: bool,
@@ -346,6 +352,7 @@ fn main() {
         chunk: 500,
         io: 128,
         cpu_workers: 0,
+        async_workers: 0,
         cost_cpu: false,
         delay_ms: 0,
         threads: false,
@@ -369,6 +376,7 @@ fn main() {
             "--chunk" => c.chunk = val().parse().unwrap(),
             "--io" => c.io = val().parse().unwrap(),
             "--cpu-workers" => c.cpu_workers = val().parse().unwrap(),
+            "--async-workers" => c.async_workers = val().parse().unwrap(),
             "--cost" => c.cost_cpu = val() == "cpu",
             "--delay-ms" => c.delay_ms = val().parse().unwrap(),
             "--threads" => c.threads = true,
@@ -383,7 +391,11 @@ fn main() {
     // add ms-scale noise to every iteration (same rationale as sync_fuse).
     let runtime = needs_tokio.then(|| {
         tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(std::thread::available_parallelism().map_or(4, std::num::NonZero::get))
+            .worker_threads(if c.async_workers > 0 {
+                c.async_workers
+            } else {
+                std::thread::available_parallelism().map_or(4, std::num::NonZero::get)
+            })
             .build()
             .expect("async runtime")
     });

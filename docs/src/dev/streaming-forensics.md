@@ -154,9 +154,49 @@ CPU geometry, not the chain, sets the mode. The async stage's driver fan-out is 
 | 32 workers, `taskset 0-15` (2 per physical core) | 105.9 / 44.8 / 89.2 µs | 174.5 / 57.2 / 149.2 µs |
 | 16 workers (`with_async_workers(16)`), `taskset 0-15` (1 per physical core) | 45.1 / 48.3 / 48.4 µs | 55.3 / 121.9 / 111.8 µs |
 
-With the same 32 drivers, pinning to 16 distinct physical cores still reaches 44.8 µs in one of three processes — so the driver count alone is not the lever at 1K, the placement is (the third process of that side reads 105.9 µs, i.e. two and three threads per physical core are both reachable at 32 drivers). At n=10000 the same probe reads 1436.9–1566.1 µs at the default geometry against 754.8–770.4 µs at 16 workers on 16 physical cores, but there the fan-out also halves (32 → 16 drivers on the one shared terminal ring), so that side confounds placement with producer contention; the 10K mode is therefore not attributed.
+With the same 32 drivers, pinning to 16 distinct physical cores still reaches 44.8 µs in one of three processes — so the driver count alone is not the lever at 1K, the placement is (the third process of that side reads 105.9 µs, i.e. two and three threads per physical core are both reachable at 32 drivers). At n=10000 the same probe reads 1436.9–1566.1 µs at the default geometry against 754.8–770.4 µs at 16 workers on 16 physical cores, but there the fan-out also halves (32 → 16 drivers on the one shared terminal ring), so that side confounds placement with producer contention; the 10K mode is therefore not attributed. Both statements were three draws per cell; the 4-side probe below re-reads them at 15 draws and at a driver count held constant, which retires the 1K placement claim (no geometry separates there) and attributes the 10K cell to the driver count.
 
-Reading protocol for the posture table: this is the `channel_bench` class of mode ([benchmarks/README.md](benchmarks/README.md) "Measurement hygiene") — a placement lottery of the *(thread count, physical core count)* pair, not a data or seed property, so a median over three session draws mixes two modes. Read the row from fresh-process draws and take the fast-mode band, and treat any draw whose 1K cell is ≳2× the others as a degraded-geometry draw (it is also identifiable by `async1_*` staying at its normal 88–91 µs in the same process). `bench-full.sh` pins `channel_bench` to `CHANNEL_CPUS` for exactly this reason; the async family has no such pin. Residual, not measured here: the 10K cell's recorded 2.30 ms edge did not recur in 13 draws, and the 16-worker geometry reads 0.75 ms — below the recorded 1.46 ms fast edge — which is a fan-out question (`io_concurrency` admission vs driver count) rather than a placement one; tracked as `async-driver-fanout-geometry`.
+Reading protocol for the posture table: this is the `channel_bench` class of mode ([benchmarks/README.md](benchmarks/README.md) "Measurement hygiene") — a placement lottery of the *(thread count, physical core count)* pair, not a data or seed property, so a median over three session draws mixes two modes. Read the row from fresh-process draws and take the fast-mode band, and treat any draw whose 1K cell is ≳2× the others as a degraded-geometry draw (it is also identifiable by `async1_*` staying at its normal 88–91 µs in the same process). `bench-full.sh` pins `channel_bench` to `CHANNEL_CPUS` for exactly this reason; the async family has no such pin. Residual, not measured here: the 10K cell's recorded 2.30 ms edge did not recur in 13 draws, and the 16-worker geometry reads 0.75 ms — below the recorded 1.46 ms fast edge — which is a fan-out question (`io_concurrency` admission vs driver count) rather than a placement one; tracked as `async-driver-fanout-geometry`, measured below.
+
+## `async0_cheap`: driver fan-out vs SMT placement, 4-side probe (2026-12-09)
+
+The previous section's 1K placement reading rests on three processes per cell and its 10K cell confounds placement with producer contention. This probe separates the two on the same 32-logical/16-physical box with `convoy-probe --shape async0` (one shared runtime per process, per-run wall, 300 runs/process, `--async-workers` pins the runtime's worker threads), fresh process per draw, `taskset` pins, and `YOUPIPE_ASYNC_MUX=N` to move the driver count at a **constant thread count** (`min(io_concurrency, N)` drivers over the same workers). The probe's plumbing (external pool attach, per-run input copy) reads its own levels, so compare modes and ordering here, not absolute µs against the criterion row.
+
+@1K, 15 fresh processes per cell (each process's 300-run median, µs; "fast" = median < 70 µs):
+
+| geometry | process medians | fast draws | med of medians | pooled p10 / p90 |
+| --- | --- | --- | --- | --- |
+| 32 workers, pin 0-31 (default) | 98/212/58/58/66/120/106/219/54/125/58/112/120/76/118 | 5/15 | 106 | 39 / 255 |
+| 32 workers, pin 0-15 | 46/102/110/106/110/94/40/94/97/92/110/77/112/94/112 | 2/15 | 97 | 39 / 142 |
+| 16 workers, pin 0-15 | 107/100/98/105/104/107/82/101/107/107/98/84/104/56/50 | 2/15 | 101 | 51 / 147 |
+| 16 workers, pin 0-31 | 64/116/77/86/82/137/139/69/109/156/160/107/82/97/59 | 3/15 | 97 | 52 / 187 |
+| 32 workers, pin 0-31, 16 drivers (`MUX=16`) | 126/79/165/63/71/90/116/104/94/118/68/118/61/107/79 | 3/15 | 94.5 | 52 / 191 |
+| 32 workers, pin 0-15, 16 drivers | 49/92/101/106/78/86/104/105/99/48/107/66/100/49/104 | 4/15 | 99 | 47 / 141 |
+| 16 workers, pin 0-15, 32 drivers (`MUX=32`) | 114/109/111/116/113/103/113/40/117/41/110/113/112/110/111 | 2/15 | 111 | 44 / 151 |
+| 16 workers, pin 0-31, 32 drivers | 57/113/225/85/86/113/68/108/59/119/111/55/114/66/112 | 5/15 | 108.5 | 39 / 259 |
+
+**@1K no geometry separates.** Every cell takes the ~40 µs fast mode in 2–5 of 15 processes and the ~100–250 µs degraded mode otherwise; the median of process medians spans 94.5–111 µs across all eight cells. The 2026-12-09 table's 3/3 fast reads at 16 workers on 16 physical cores were draw luck: the same cell reads 2/15 in a later pass, and a 5-draw pre-run of the `16 workers / 32 drivers` cell happened to land 4/5 fast before its 15-draw pass read 2/15. The 1K mode is a per-process execution-rate lottery that no probed thread placement or driver count moves.
+
+@10K, 5 fresh processes per cell:
+
+| geometry | process medians (µs) | read |
+| --- | --- | --- |
+| 32 workers, pin 0-31 (default) | 1412/1508/1576/1577/1604 | 1544 |
+| 32 workers, pin 0-15 | 917/927/1042/1045/1057 | 1014 |
+| 16 workers, pin 0-15 | 754/756/785/818/904 | 791 |
+| 16 workers, pin 0-31 | 421/632/706/734/782 | 698 |
+| 32 workers, pin 0-31, 16 drivers | 558/692/736/738/831 | 726 |
+| 32 workers, pin 0-15, 16 drivers | 758/761/813/830/864 | 800 |
+| 16 workers, pin 0-15, 32 drivers | 945/975/1054/1058/1066 | 1024 |
+| 16 workers, pin 0-31, 32 drivers | 799/864/900/907/972 | 883 |
+
+**@10K the terminal-ring producer count is the lever; placement is second order.** With the thread count held at 32, 16 drivers read 726–800 µs against 1014–1544 µs at 32 drivers (−30…−53 %), and the pin matters only under 32 drivers (1544 → 1014, −34 %; under 16 drivers 726 vs 800, −9 %). The reverse direction confirms it: 32 drivers over 16 threads read 883–1024 µs against 698–791 µs for 16 drivers, so the driver count, not the thread count, moves the cell. `async0` is the feeder-saturated shape whose 128-in-flight items sit on a few drivers that all send into the one shared terminal ring; halving the senders halves the cursor contention.
+
+**The cap is shape-specific.** Holding 32 threads and cutting drivers 32 → 16 (`--cost cpu`, 12 runs × 3 processes, pin 0-31): `async0_cpu` @100K 14221 → 7325 µs (−48 %) and @10K 1499 → 832 µs (−44 %), but `async1_cpu` @100K 17041 → 20114 µs (+18 %) and @10K 1377 → 1607 µs (+17 %), `async2_cpu` flat (17815 vs 17848 µs @100K). Capping the worker threads to the 16 physical cores instead (`16 workers / 16 drivers`) reads the same bifurcation: `async0_cpu` @100K 14437 → 7256 µs and `async1_cpu` @100K 16802 → 19809 µs (+18 %), `async2_cpu` flat. The sync-fed `async1` shape throttles its send density through the prefix, so its terminal ring is uncontended and one driver per worker is what keeps its CPU work on all 32 threads; only the dense-send async-only shape profits from fewer producers.
+
+**Criterion confirmation of the shape bifurcation** (same bench binary, `--compare latest` replay interleave, `--track-env YOUPIPE_ASYNC_MUX` baseline vs `--worker-env YOUPIPE_ASYNC_MUX=16`, 2 s budget): `async0_cheap/100K` 14.26 → 7.05 ms (−50.7 %, improved), `async0_cheap/10K` −65 % (inconclusive: the fresh-process re-measurement disagreed), while `async1_cheap/100K` +17.0 %, `async1_cpu/100K` +14.6 % and `async1_ordered_cpu/100K` +9.3 % regressed — the convoy-probe direction on the real rows. The 1K rows read −26…−68 % on both families, which is the degraded baseline draw (173.6 µs), not a driver-count effect; the 1K cell is the lottery described above.
+
+Verdict: no physical-core-aware default on `async_workers` or on the driver fan-out. It would convert `async0`'s 2× into an `async1_cpu` −18 %, and it moves nothing at 1K. Guidance instead: an async-only (feeder-fed) chain that is channel-bound can pin `with_async_workers(<physical cores>)` or `YOUPIPE_ASYNC_MUX=<physical cores>`; a sync-fed async stage keeps the default. Landed: the `convoy-probe --async-workers` knob and the doc corrections; item `async-driver-fanout-geometry` closed.
 
 ## Stream-side hang stakeout: negative; async panic-swallow race caught (2026-10-25)
 

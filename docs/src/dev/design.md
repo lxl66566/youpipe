@@ -100,6 +100,8 @@ The `scope()` API allows closures to borrow stack-local variables without `'stat
 every `PipeRef` closure, and the terminal blocks until every worker finishes —
 borrowed inputs and captured stack locals are both covered.
 
+The streaming engine has no borrowed entry, and the `'static` bounds are why (design study: todograph item `owned-entry-input-copy`). Its items cross bounded channels that are `'static` at both levels — youpipe's `SendItem<T>: Clone + Send + 'static` and the vendored crossfire fork's own `impl<T: 'static> Flavor for Array<T>` — into detached pool jobs (`ComputePool::submit` takes `FnOnce() + Send + 'static`) or dedicated OS threads, and its stage closures are `'static` for the same reason. The fused engine's lifetime erasure (`unsafe JobRef::new` inside `hybrid_dispatch`) is sound only because its driver blocks on a `CountLatch` until every chunk completed; a streaming worker holds its input for the whole run while parked on a channel, so the equivalent needs a lifecycle-bounded job layer (a per-run completion latch, plus `std::thread::scope` for the dedicated-thread fallback) and `'env` threaded through `StageSpawn`, every stage node and `StreamPipe` — a scoped streaming runtime. `.stage_async` is excluded outright: the M:N drivers are spawned runtime tasks (`Future + Send + 'static`) while the calling thread runs the collector, so no `'env` value can ride one. Consequence: pure `.stage()` chains are loan-capable through `pipe_ref` (they execute on the fused core by the pass-through), and every channel topology takes owned items.
+
 ### Async runtime
 
 Async stages (`stage_async`) run on a pluggable [`AsyncRuntime`] backend.
