@@ -252,16 +252,16 @@ impl<T: Send + Unpin + 'static> AsyncIntake<T> for RxIntake<T> {
         claim_poll(&self.rx, out, cap)
     }
 
-    /// Registration-free fast path first (`try_recv`), then one poll of the
-    /// cached recv — on `Pending` the slot's waker node stays registered
-    /// with the ring (slot-owned, no future held between polls), so an
-    /// arrival wakes the parked driver; the next poll re-validates in place.
+    /// One poll of the cached recv: the fork's `poll_item` opens with the
+    /// same non-blocking pop, so a ready item resolves without a waker
+    /// registration and an empty ring arms the slot's node (no future is
+    /// held between polls, so the registration outlives the poll and an
+    /// arrival wakes the parked driver; the next poll re-validates in
+    /// place). A `try_recv` probe ahead of it doubled every empty-park's
+    /// ring walk — 0.28 walks/item at p50 831 ns on the 32-driver mixed
+    /// ring (`hotpath-profile stream-engine-async 1000000 10`).
     fn poll_claim(&mut self, cx: &mut Context<'_>) -> Poll<Option<T>> {
-        match self.rx.try_recv() {
-            Ok(item) => return Poll::Ready(Some(item)),
-            Err(TryRecvError::Closed) => return Poll::Ready(None),
-            Err(TryRecvError::Empty) => {},
-        }
+        // `Ready(Err)` = every sender dropped and the ring drained (EOF).
         self.rx.poll_recv_cached(cx, &mut self.slot).map(Result::ok)
     }
 }

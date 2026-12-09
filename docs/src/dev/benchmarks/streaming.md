@@ -565,3 +565,28 @@ terminal-paced row noise — `async1_cheap/100000` +3.1 % (8/25), `async1_ordere
 shape's wall is claim-side paced (site (a) dominates); once claims batch, the
 collector's per-item store sits under the throughput line. **Verdict: default off**,
 kept as the A/B vehicle.
+
+## Single-ring async intake: `poll_claim`'s duplicate walk (2026-12-09)
+
+`RxIntake::poll_claim` probed the ring with `AsyncReceiver::try_recv` before
+falling through to the fork's `poll_recv_cached`, whose `poll_item` opens with
+the same non-blocking pop. Every empty poll — the base state of a driver waiting
+on its intake — paid that walk twice. Attribution
+(`hotpath-profile stream-engine-async 1000000 10`, one process): the driver side
+reads 0.28 `AsyncReceiver::try_recv` calls/item at p50 831 ns on the MPMC mixed
+ring shared by every driver and producer, ~74 % of the summed driver-thread
+budget, all of it from the probe (`try_claim`'s per-item arm is off by default).
+
+Fix: `poll_claim` is one `poll_recv_cached`. The ready path still pops before any
+waker registration (pinned by `rx_intake_poll_claim_ready_path_is_registration_free`);
+EOF still resolves through the fork's disconnected-after-drain verdict.
+
+Verdict (replay interleave against the stored pre-change run `9d208c96`,
+`sharded_term_async/async1_*` @100K, `--precision 3 --max-time 25s`):
+`async1_cheap/100000` **−3.6 % [±1.3 %] improved**, `async1_cpu/100000` −0.6 %
+(inconclusive, CI ±1.2 %), `async1_ordered_cpu/100000` −3.9 % (inconclusive —
+the fresh-process confirmation draw disagreed, layout luck rather than
+mechanism). Nothing regressed; the shape is collector-paced (`drain_unordered_async`
+= 97.6 % of wall), so the driver-side saving shows up as CPU headroom on the
+runtime workers, not as wall clock. Kept: it removes duplicated work at no
+measured cost.
