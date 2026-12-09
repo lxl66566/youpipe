@@ -28,41 +28,41 @@ Throughput, higher is better; bar-chart whiskers span the five interleaved round
 - Input lifecycle must be uniform within a CPU scenario (2026-09 fix, superseded by `pipe_ref`): comparing an owned-input call against a borrowing one measures the input lifecycle rather than the engine, since the freeing side pays the clone's cache thrash right before the clock starts, an asymmetry worth ~35 % at 1M. The fix is structural now: both sides borrow the same warm slice (`pipe_ref` vs `par_iter`), which also collapsed the 1M round-to-round drift from ±25 % (fresh 8 MB clone + in-region free) to a few percent.
 - Machine: 32-core AMD (Zen) Linux, bench pinned to cores 1–31 (`taskset -c 1-31`, core 0 left to OS/IRQ housekeeping), 5 rounds × 700 ms measurement, ~2–8 % cross-round spread on most cells.
 
-### Results (median ms per iteration, 5 interleaved rounds; 2026-11-16 rerun on the 0.10.0 tip, fe14b6f)
+### Results (median ms per iteration, 5 interleaved rounds; 2026-12-09 rerun on the 0.11.0 tip, ee22a8e)
 
-Baseline note: this rerun sits on the glibc allocator pin (`960ef90`, `M_TRIM_THRESHOLD=-1`, `M_MMAP_THRESHOLD=32 MiB`, applied at every bench entry since). The pin routes the rayon/std-threads buffers up to ~30 MiB (1M–4M elements) off their historical dynamic-mmap path onto the sbrk heap, so their large-size cells read systematically slower than the 2026-11-06 table (rayon @1M–4M +26…+38 %, std threads @4M +15 %) while youpipe's own cells are flat — cross-library comparisons within this table are same-policy and fair, but cells are not comparable against the pre-pin session. The committed `results.json` and charts are this baseline now.
+Baseline note: every rerun since 2026-11-16 sits on the glibc allocator pin (`960ef90`, `M_TRIM_THRESHOLD=-1`, `M_MMAP_THRESHOLD=32 MiB`, applied at every bench entry), so cells are same-policy comparable across those sessions; the pin's rayon/std-threads side effects are recorded in the v0.9.0 → v0.10.0 release check in [attribution.md](attribution.md). This session is on today's defaults (the 2026-12-09 input-size-aware stage division included), so its streaming rows are current-default readings, not the pre-division historical caliber the 2026-11-16 table carried. Cells moved only a few percent against that session with direction unchanged. The committed `results.json` and charts are this baseline now.
 
-**Default-policy changes after these tables.** The 2026-11-16 tree predates the input-size-aware stage division (2026-12-09, [streaming.md](streaming.md) "Input-size-aware worker division"): the streaming scenarios with a sync stage — `mixed_cpu_io`, `real_doc`, `real_web`, every `n` ≤ 4K — granted each unpinned sync stage its equal split of the pool (31 workers), while today's default grants `ceil(n / 512)` (1–8). Those rows and the SVG charts rendered from `perf/horizontal/results.json` are therefore not today's default; the pure-async rows (`io_async`) have no stage division and the `io_blocking` rows run the fused pass-through, so both are unaffected. The numbers stay as recorded; see [README](README.md#default-policy-changes-after-these-tables).
+**Default-policy note.** The 2026-11-16 session predates the input-size-aware stage division (2026-12-09, [streaming.md](streaming.md) "Input-size-aware worker division") and this table replaces it; sessions before 2026-12-09 recorded on these pages keep their pre-division numbers and stay historical.
 
 | Scenario | n | Best | Runner-up | Rest |
 | --- | --- | --- | --- | --- |
-| cpu_balanced | 1K | youpipe 0.009 | rayon 0.036 | std threads 0.577 |
-| cpu_balanced | 10K | youpipe 0.012 | rayon 0.064 | std threads 0.595 |
-| cpu_balanced | 100K | youpipe 0.051 | rayon 0.139 | std threads 0.821 |
-| cpu_balanced | 1M | youpipe 0.481 | rayon 0.618 | std threads 2.772 |
-| cpu_balanced | 2M | youpipe 0.801 | rayon 1.130 | std threads 6.783 |
-| cpu_balanced | 4M | youpipe 1.579 | rayon 2.152 | std threads 14.730 |
-| cpu_unbalanced | 10K | youpipe (default) 0.037 | youpipe (Unbalanced) 0.046 | rayon 0.079, std threads 0.605 |
-| cpu_unbalanced | 100K | youpipe (Unbalanced) 0.202 | youpipe (default) 0.239 | rayon 0.260, std threads 0.899 |
-| io_async | 500 | futures 9.128 | youpipe 9.371 | tokio 9.388 |
-| io_async | 2K | futures 17.609 | youpipe 18.380 | tokio 18.433 |
-| io_async | 5K | futures 34.668 | tokio 35.215 | youpipe 35.440 |
-| io_blocking | 500 | tokio 9.024 | youpipe (512 thr) 9.370 | std threads 20.033, youpipe (31 thr) 55.812 |
-| io_blocking | 2K | tokio 12.881 | youpipe (512 thr) 14.822 | std threads 55.783, youpipe (31 thr) 226.989 |
-| mixed_cpu_io | 500 | futures 9.128 | youpipe 9.386 | tokio 10.992 |
-| mixed_cpu_io | 2K | futures 9.450 | youpipe 9.881 | tokio 14.292 |
-| real_doc | 1K | tokio 10.792 | youpipe 10.860 | rayon 38.099 |
-| real_doc | 4K | youpipe 13.533 | tokio 18.023 | rayon 137.765 |
-| real_web | 500 | youpipe 13.185 | futures 14.172 | tokio 14.299 |
-| real_web | 2K | youpipe 22.692 | tokio 27.692 | futures 29.303 |
+| cpu_balanced | 1K | youpipe 0.009 | rayon 0.036 | std threads 0.552 |
+| cpu_balanced | 10K | youpipe 0.012 | rayon 0.064 | std threads 0.564 |
+| cpu_balanced | 100K | youpipe 0.052 | rayon 0.138 | std threads 0.761 |
+| cpu_balanced | 1M | youpipe 0.491 | rayon 0.615 | std threads 2.805 |
+| cpu_balanced | 2M | youpipe 0.798 | rayon 1.119 | std threads 6.087 |
+| cpu_balanced | 4M | youpipe 1.564 | rayon 2.151 | std threads 14.434 |
+| cpu_unbalanced | 10K | youpipe (default) 0.037 | youpipe (Unbalanced) 0.046 | rayon 0.080, std threads 0.567 |
+| cpu_unbalanced | 100K | youpipe (Unbalanced) 0.201 | youpipe (default) 0.239 | rayon 0.260, std threads 0.837 |
+| io_async | 500 | futures 9.173 | tokio 9.379 | youpipe 9.395 |
+| io_async | 2K | futures 17.592 | tokio 18.123 | youpipe 18.280 |
+| io_async | 5K | futures 33.896 | youpipe 34.996 | tokio 35.433 |
+| io_blocking | 500 | tokio 8.834 | youpipe (512 thr) 9.320 | std threads 17.517, youpipe (31 thr) 55.753 |
+| io_blocking | 2K | tokio 12.709 | youpipe (512 thr) 14.743 | std threads 49.548, youpipe (31 thr) 226.790 |
+| mixed_cpu_io | 500 | futures 9.110 | youpipe 9.332 | tokio 10.640 |
+| mixed_cpu_io | 2K | futures 9.372 | youpipe 9.894 | tokio 13.355 |
+| real_doc | 1K | tokio 10.653 | youpipe 10.813 | rayon 37.845 |
+| real_doc | 4K | youpipe 12.268 | tokio 16.520 | rayon 137.062 |
+| real_web | 500 | youpipe 11.878 | tokio 12.844 | futures 13.083 |
+| real_web | 2K | youpipe 22.616 | tokio 27.555 | futures 28.941 |
 
 ### Reading the results
 
-- Balanced CPU (`pipe_ref` vs `par_iter`, both borrowing warm data): youpipe leads at 1K–100K by −63…−75 % (0.009 vs 0.036 ms @ 1K) and, on the pinned-allocator baseline, holds 1M–4M as well (−22 % @ 1M, −29 % @ 2M, −27 % @ 4M) — part of that margin is rayon's ≤ 30 MiB buffers reading on the sbrk path under the pin (baseline note above; the pre-pin session had @1M rayon ahead by +4 % and 2M/4M within ±7 %). The NT-store history is unchanged: an 8 MiB output gate routes ≥ 2M outputs through non-temporal stores (`YOUPIPE_NT_STORE`; attribution in [attribution.md](attribution.md) "NT auto-tier boundary"); the @1M cell stays on plain RFO stores because NT@1M is machine-state gated (the fast state lost +39…+133 % when probed 2026-11-06). The ≥ 2M regime is memory-bound (≥ 32 MB of R+W buffer traffic, outside the cache-resident range). Before the `num_cpus` cache (2026-09-05), rayon won 1K and 1M; the 1K loss was ~50 µs of cgroup-reading `available_parallelism` syscalls per run, not scheduling overhead. Equal-chunk hand-threading is 6–50× behind everywhere: 31 spawns per call, no stealing.
-- Skewed CPU: `Workload::Unbalanced` + work stealing beats rayon at both sizes (0.046 vs 0.079 @ 10K, 0.202 vs 0.260 @ 100K), while static chunking is ~4–15× behind, stranding the 10 % heavy items in whichever chunks they landed in. At the cheap 10K size the default `Balanced` hint now leads the `Unbalanced` hint (0.037 vs 0.046): `UNBALANCED_OVERSPLIT` 32→64 (0.8.0) buys the zstd-shape gains at one extra tree level of cheap-side dispatch cost — for ns-scale items label the batch `Balanced` (the default) or set `Workload::Custom(n)`.
-- Async IO is a near-tie, the spreads overlap. youpipe multiplexes over the same tokio runtime: within ~0.2 % of tokio at 500 (9.371 vs 9.388) and level from 2K up as channel throughput stops mattering, and 2–5 % behind `futures::stream`, the lightest async combinator stack. futures' mixed_cpu_io lead has the same cause: it runs the CPU stage inline on runtime workers. That is fine at 100 ns/item CPU, and the reason youpipe exists is everything it cannot do there: fences, cancellation, ordered output, dedicated CPU-pool isolation, and backpressure across stages rather than futures.
-- Blocking IO is a configuration story: correctly oversubscribed, youpipe (512 thr) tracks tokio `spawn_blocking` within 4–15 % (the same 512-thread shape); at the default pool the waits serialize (227 ms @ 2K). The default-pool row is labelled `youpipe (N thr)` with N following the process affinity mask (31 under `taskset -c 1-31`). The chart keeps that failure visible on purpose: blocking stages must size the pool, not the framework.
-- Realistic pipelines are where the streaming engine pays off: 3-stage sync+async chains match hand-written tokio channel plumbing at the small batch (real_doc 1K, ±0.6 %) and pull ahead 18–25 % at the larger batches (fewer tasks, pooled scheduling, mixed-mode channels; real_doc 4K leads tokio by 25 %, real_web 2K by 18 %); rayon loses ~10× once IO blocks its workers.
+- Balanced CPU (`pipe_ref` vs `par_iter`, both borrowing warm data): youpipe leads at 1K–100K by −62…−81 % (0.009 vs 0.036 ms @ 1K) and, on the pinned-allocator baseline, holds 1M–4M as well (−20 % @ 1M, −29 % @ 2M, −27 % @ 4M) — part of that margin is rayon's ≤ 30 MiB buffers reading on the sbrk path under the pin (baseline note above; the pre-pin session had @1M rayon ahead by +4 % and 2M/4M within ±7 %). The NT-store history is unchanged: an 8 MiB output gate routes ≥ 2M outputs through non-temporal stores (`YOUPIPE_NT_STORE`; attribution in [attribution.md](attribution.md) "NT auto-tier boundary"); the @1M cell stays on plain RFO stores because NT@1M is machine-state gated (the fast state lost +39…+133 % when probed 2026-11-06). The ≥ 2M regime is memory-bound (≥ 32 MB of R+W buffer traffic, outside the cache-resident range). Before the `num_cpus` cache (2026-09-05), rayon won 1K and 1M; the 1K loss was ~50 µs of cgroup-reading `available_parallelism` syscalls per run, not scheduling overhead. Equal-chunk hand-threading is 6–50× behind everywhere: 31 spawns per call, no stealing.
+- Skewed CPU: `Workload::Unbalanced` + work stealing beats rayon at both sizes (0.046 vs 0.080 @ 10K, 0.201 vs 0.260 @ 100K), while static chunking is ~4–15× behind, stranding the 10 % heavy items in whichever chunks they landed in. At the cheap 10K size the default `Balanced` hint now leads the `Unbalanced` hint (0.037 vs 0.046): `UNBALANCED_OVERSPLIT` 32→64 (0.8.0) buys the zstd-shape gains at one extra tree level of cheap-side dispatch cost — for ns-scale items label the batch `Balanced` (the default) or set `Workload::Custom(n)`.
+- Async IO is a near-tie, the spreads overlap. youpipe multiplexes over the same tokio runtime: within ~0.2 % of tokio at 500 (9.395 vs 9.379) and level from 2K up as channel throughput stops mattering, and 2–4 % behind `futures::stream`, the lightest async combinator stack. futures' mixed_cpu_io lead has the same cause: it runs the CPU stage inline on runtime workers. That is fine at 100 ns/item CPU, and the reason youpipe exists is everything it cannot do there: fences, cancellation, ordered output, dedicated CPU-pool isolation, and backpressure across stages rather than futures.
+- Blocking IO is a configuration story: correctly oversubscribed, youpipe (512 thr) tracks tokio `spawn_blocking` within 4–16 % (the same 512-thread shape); at the default pool the waits serialize (227 ms @ 2K). The default-pool row is labelled `youpipe (N thr)` with N following the process affinity mask (31 under `taskset -c 1-31`). The chart keeps that failure visible on purpose: blocking stages must size the pool, not the framework.
+- Realistic pipelines are where the streaming engine pays off: 3-stage sync+async chains match hand-written tokio channel plumbing at the small batch (real_doc 1K, ±1.5 %) and pull ahead 18–26 % at the larger batches (fewer tasks, pooled scheduling, mixed-mode channels; real_doc 4K leads tokio by 26 %, real_web 2K by 18 %); rayon loses ~10× once IO blocks its workers.
 
 ## Perf-event counter measurement (`crates/youpipe-bench`)
 

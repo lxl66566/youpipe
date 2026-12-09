@@ -126,12 +126,11 @@ fn pool_size(cpus: usize) -> usize {
     // Override to sweep. Default: 3 × num_cpus (capped) so each of the 3 sync
     // stages gets ~num_cpus workers — saturating CPU for encrypt without
     // oversubscribing it.
-    if let Ok(v) = std::env::var("FC_POOL") {
-        if let Ok(n) = v.parse::<usize>() {
-            if n > 0 {
-                return n;
-            }
-        }
+    if let Ok(v) = std::env::var("FC_POOL")
+        && let Ok(n) = v.parse::<usize>()
+        && n > 0
+    {
+        return n;
     }
     (cpus.max(4) * 3).min(128)
 }

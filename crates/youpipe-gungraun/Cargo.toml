@@ -8,7 +8,7 @@
 # Requires Linux + valgrind >= 3.20 and a gungraun-runner binary version-
 # matched to the `gungraun` dev-dependency:
 #
-#   cargo install --version 0.19.4 gungraun-runner
+#   cargo install --version 0.20.1 gungraun-runner
 #   cargo bench -p youpipe-gungraun                # everything
 #   cargo bench -p youpipe-gungraun --bench fused -- --list
 #
@@ -49,7 +49,7 @@ youpipe = { path = "../youpipe", default-features = false }
 
 [dev-dependencies]
 crossbeam-channel = { workspace = true }
-gungraun          = "0.19.4"
+gungraun          = "0.20.1"
 
 # Lab bench (publish = false): intentionally not inheriting the workspace lint set.
 [lints]

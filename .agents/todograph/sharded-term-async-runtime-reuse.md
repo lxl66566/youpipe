@@ -1,6 +1,6 @@
 ---
 id: sharded-term-async-runtime-reuse
-description: "`sharded_term_async` built a tokio runtime per `run()`: ~810 µs of the ~920 µs 1K rows, a 10x dilution of every async-stage A/B — landed as a process-wide recycling cache"
+description: "`sharded_term_async` built a tokio runtime per `run()`: ~810 µs of the ~920 µs 1K rows, 10x dilution of every async-stage A/B — landed as a process-wide cache"
 status: done
 priority: 2
 type: task

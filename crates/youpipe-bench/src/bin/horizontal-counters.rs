@@ -185,26 +185,24 @@ fn vma_of(addr: usize) -> Option<VmaInfo> {
     let mut in_range = false;
     let mut info: Option<VmaInfo> = None;
     for line in smaps.lines() {
-        if let Some((range, _perms)) = line.split_once(' ') {
-            if let Some((s, e)) = range.split_once('-') {
-                if let (Ok(s), Ok(e)) = (usize::from_str_radix(s, 16), usize::from_str_radix(e, 16))
-                {
-                    in_range = addr >= s && addr < e;
-                    if in_range {
-                        info = Some(VmaInfo {
-                            start: s,
-                            end: e,
-                            size_kb: 0,
-                            rss_kb: 0,
-                            anon_hugepages_kb: 0,
-                        });
-                    }
-                    continue;
-                }
+        if let Some((range, _perms)) = line.split_once(' ')
+            && let Some((s, e)) = range.split_once('-')
+            && let (Ok(s), Ok(e)) = (usize::from_str_radix(s, 16), usize::from_str_radix(e, 16))
+        {
+            in_range = addr >= s && addr < e;
+            if in_range {
+                info = Some(VmaInfo {
+                    start: s,
+                    end: e,
+                    size_kb: 0,
+                    rss_kb: 0,
+                    anon_hugepages_kb: 0,
+                });
             }
+            continue;
         }
-        if in_range {
-            if let (Some(i), Some((k, kb))) = (
+        if in_range
+            && let (Some(i), Some((k, kb))) = (
                 info.as_mut(),
                 line.trim().split_once(':').and_then(|(k, v)| {
                     v.trim()
@@ -213,13 +211,13 @@ fn vma_of(addr: usize) -> Option<VmaInfo> {
                         .and_then(|n| n.parse::<usize>().ok())
                         .map(|kb| (k, kb))
                 }),
-            ) {
-                match k {
-                    "Size" => i.size_kb = kb,
-                    "Rss" => i.rss_kb = kb,
-                    "AnonHugePages" => i.anon_hugepages_kb = kb,
-                    _ => {},
-                }
+            )
+        {
+            match k {
+                "Size" => i.size_kb = kb,
+                "Rss" => i.rss_kb = kb,
+                "AnonHugePages" => i.anon_hugepages_kb = kb,
+                _ => {},
             }
         }
     }

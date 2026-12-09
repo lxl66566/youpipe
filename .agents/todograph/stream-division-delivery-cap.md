@@ -1,6 +1,6 @@
 ---
 id: stream-division-delivery-cap
-description: Decide the worker-count policy for cheap streaming stages: keep the input-size division, ship measured per-shape pin guidance (no default cap, no new knob)
+description: "Decide the worker-count policy for cheap streaming stages: keep the input-size division, ship measured per-shape pin guidance (no default cap, no new knob)"
 status: done
 priority: 0
 type: task

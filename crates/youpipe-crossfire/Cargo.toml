@@ -104,9 +104,11 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 # Upstream's own lints, kept as-is to stay diffable against the fork repo;
 # missing_safety_doc added for the same reason as youpipe-concurrent-queue's
-# (upstream unsafe helpers carry no # Safety docs).
+# (upstream unsafe helpers carry no # Safety docs), manual_is_multiple_of
+# against the fork's own test suite (newer nightly clippy).
 [lints.clippy]
 bool_assert_comparison   = "allow"
+manual_is_multiple_of   = "allow"
 nonnull_unchecked_on_box_ptr = "allow"
 missing_safety_doc     = "allow"
 new_ret_no_self         = "allow"

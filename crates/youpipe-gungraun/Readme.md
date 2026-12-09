@@ -28,10 +28,10 @@ checks and for CI regression gating.
 
 - Linux + valgrind ≥ 3.20.
 - `gungraun-runner`, version-matched to the `gungraun` dev-dependency
-  (0.19.4), on `PATH` at benchmark runtime:
+  (0.20.1), on `PATH` at benchmark runtime:
 
   ```bash
-  cargo install --version 0.19.4 gungraun-runner
+  cargo install --version 0.20.1 gungraun-runner
   ```
 
 The crate (lib + bench targets) compiles on any host; the bench targets set

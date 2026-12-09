@@ -655,3 +655,28 @@ Stream readings (steal-first vs injector-first, confirmation draw in brackets):
 | `with_fence/100000` | −0.21 | −0.66 |
 
 Reading the grid: `heavy_tail`'s per-seed sign reproduces across sessions (s2/s3/s6 favor steal-first, s4/s5 favor injector-first, mean over seeds −0.05 %) yet a 6-seed mean is exactly what this shape cannot support — its wall clock is the single 2 MB monster item's completion, and which worker pops that chunk is seed luck, not the probe order. The `.../1000` stream rows sit below their own placebo floor, so only the 100 K rows are verdict cells: all six are confirmed regressions of the scan-first order at +3.1…+8.1 %, versus a ≤1.5 % placebo band on the same rows. Both families therefore confirm the landed order; no work-search change was landed.
+
+## v0.10.0 → v0.11.0 release regression check (2026-12-09)
+
+The 0.11.0 train's dependency round (`2bb1560`: lockfile-wide update, gungraun 0.20.1, lab-only aes-gcm/getrandom/zstd majors) against the pre-upgrade tip `0af05b2`. The youpipe grid ran as tourbillon `--compare` replay A/Bs against freshly measured `0af05b2` baseline binaries (all sides `taskset -c 1-31`, `channel_bench` pinned to `1,2`, machine lock held throughout).
+
+Two protocol traps fired before any verdict could be trusted:
+
+- **History pruning silently downgrades compares.** tourbillon keeps only the newest 8 baseline executables per workspace; the older fingerprints paired from stored samples only, which renders as a normal table but is cross-session loaded mode (the `†cross-session` footnote) with no drift cancellation. The first release pass read broad +20…+107 % "regressions" in exactly that mode. Pass `--gc 32` (or higher) on every baseline measure and every compare; a footnote-free table is the precondition for reading deltas.
+- **Loaded-mode flags are drift until replay says otherwise.** Under replay interleave the broad flags inverted: `sharded_term/expand_ordered/100000` (flagged +62.75 % ±2.86 %) read −15.67 % improved, `pool_reuse/global_default` (flagged +15.07 %) read −2.51 % improved, `async_vs_tokio` and `expand` read flat. Never promote a loaded-mode delta to a regression claim; the campaign logs (`/tmp/pl-ab/`) keep the per-target A/B tables.
+
+The one family that survived replay attribution: **sync_fuse cancel/fence**, regressed by parking_lot 0.13.0 (the round's only lock-protocol dependency; youpipe-sys wraps `parking_lot::{Mutex, Condvar}` for the pool's park/unpark paths). A pin-back control — same HEAD, whole graph held at parking_lot 0.12.5 (youpipe-sys *and* the crossfire waker registry's direct import; verified via `cargo tree --workspace -i parking_lot`) — read flat or improved on every flagged id while the 0.13 side regressed:
+
+| id (replay, vs `0af05b2`) | parking_lot 0.13 | pin-back 0.12.5 |
+| --- | --- | --- |
+| `sync_fuse/cancel_pair_cpu/100000/merged` | +10.94 % [±6.31 %] | −36.86 % [±8.76 %] |
+| `sync_fuse/cancel_quad_cpu/10000/split` | +1.51 % [±0.383 %] | −0.01 % [±0.876 %] |
+| `sync_fuse/cancel_quad_cpu/100000/merged` | +30.96 % [±3.95 %] | −17.01 % [±9.11 %] |
+| `sync_fuse/fence_pair_cpu/1000/merged` | +26.86 % [±16.2 %] | −7.12 % [±4.74 %] |
+| `sync_fuse/fence_pair_cpu/100000/split` | +246.65 % [±8.08 %] | −4.62 % [±3.21 %] |
+
+Mechanism (upstream 0.13 sources, tag `parking_lot-v0.13.0`): per-op futex syscall counts are unchanged, but `unlock_inner` now publishes the lock free (`fetch_sub(LOCKED_BIT)`) µs before the waiter's futex WAKE — 0.12.5 released under the bucket lock immediately before the wake — and eventual fairness (`FairTimeout`'s TOKEN_HANDOFF) is gone, so every wake is a re-CAS race the waiter can lose against a fresh contender. A lost handoff adds a full park/wake syscall pair plus scheduler latency. The fence/cancel shapes park the driver on `LockLatch`/`CountLatch` with `notify_all` under the guard (`pool/latch.rs`) and workers on the `WorkerSleepState` condvar: park/unpark-heavy, contention-shaped, exactly the convoy profile. The clean families are the control group: CPU-sustained rows rarely park, and `sharded_term_async` *improved* (async wakees relock no parking_lot mutex, and 0.13 dropped 0.12.5's per-wake `Instant::now`).
+
+Decision: **parking_lot is held on the 0.12 line** for this train (`crates/youpipe-sys/Cargo.toml` carries the reason; the whole graph resolves 0.12.5 so the crossfire registry rides the same pin). Post-pin re-check on the released build: `fence_pair_cpu/100000/split` −0.07 % unchanged, `cancel_quad_cpu/100000/merged` −20.31 % improved; `cancel_pair_cpu/100000` read +20.83 % ±11 % on one draw and −25.11 % ±6.77 % improved on a forced fresh redraw (`--rerun`), i.e. inside the family's noise band, not a residual.
+
+Rows that regressed on both the 0.13 and the pin-back tree (sharded_term's ~1–2 % scatter, `channel_throughput/youpipe_mpmc/100000` +6.6/+3.4 %, io oversub trend) are shared with the pin-back and therefore not parking_lot: small, mostly unconfirmed, consistent with the cross-build layout band. The gungraun leaf-loop canary moved 1 615 996 → 1 710 905 Ir (+5.9 %) identically under both parking_lot versions — a cross-tree/toolchain codegen drift since the table above was recorded, not a dependency effect; re-anchor pending (todo).

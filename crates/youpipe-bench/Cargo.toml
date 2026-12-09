@@ -45,8 +45,8 @@ harness = false
 name    = "perf_events"
 
 [dependencies]
-aes-gcm   = "0.10"
-getrandom = "0.2"
+aes-gcm   = "0.11"
+getrandom = "0.4"
 # Single-sourced with youpipe's requirement in [workspace.dependencies]: the
 # probes and the `HotpathGuard` in the profile binary must share one global
 # state.
@@ -56,7 +56,7 @@ log       = { workspace = true, features = ["std"], optional = true }
 rayon     = { workspace = true }
 tokio     = { workspace = true, features = ["fs"] }
 youpipe   = { path = "../youpipe" }
-zstd      = "0.13"
+zstd      = "0.14"
 
 [dev-dependencies]
 criterion               = { workspace = true }

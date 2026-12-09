@@ -22,7 +22,7 @@ default-members = ["crates/youpipe", "crates/youpipe-sys"]
 # diffable upstream), and off-train crates (benches, youpipe-fuzz) set
 # `publish = false`.
 [workspace.package]
-version      = "0.10.0"
+version      = "0.11.0"
 edition      = "2024"
 rust-version = "1.88"
 repository   = "https://github.com/lxl66566/youpipe"
@@ -32,19 +32,19 @@ license      = "Apache-2.0"
 # forks keep self-contained specs for diffability; youpipe-fuzz cannot
 # inherit (excluded).
 [workspace.dependencies]
-concurrent-queue  = { package = "youpipe-concurrent-queue", path = "crates/youpipe-concurrent-queue", version = "0.10.0" }
+concurrent-queue  = { package = "youpipe-concurrent-queue", path = "crates/youpipe-concurrent-queue", version = "0.11.0" }
 criterion         = "0.8"
 crossbeam-channel = "0.5"
-crossfire         = { package = "youpipe-crossfire", path = "crates/youpipe-crossfire", version = "0.10.0" }
+crossfire         = { package = "youpipe-crossfire", path = "crates/youpipe-crossfire", version = "0.11.0" }
 hotpath           = "0.33"
 libc              = "0.2"
 log               = "0.4"
 loom              = "0.7"
 rayon             = "1"
-st3               = { package = "youpipe-st3", path = "crates/youpipe-st3", version = "0.10.0" }
+st3               = { package = "youpipe-st3", path = "crates/youpipe-st3", version = "0.11.0" }
 tokio             = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 tourbillon        = "0.4.0"
-youpipe-sys       = { path = "crates/youpipe-sys", version = "0.10.0" }
+youpipe-sys       = { path = "crates/youpipe-sys", version = "0.11.0" }
 
 [workspace.lints.clippy]
 all                     = { level = "warn", priority = -1 }

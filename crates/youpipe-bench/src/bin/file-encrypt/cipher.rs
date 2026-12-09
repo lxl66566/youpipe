@@ -20,7 +20,7 @@
 
 use aes_gcm::{
     Aes256Gcm,
-    aead::{AeadInPlace, KeyInit, generic_array::GenericArray},
+    aead::{AeadInOut, KeyInit, Nonce, Tag},
 };
 
 /// Random nonce length (AES-GCM standard = 96 bit).
@@ -59,9 +59,9 @@ pub struct Cipher {
 impl Cipher {
     pub fn new(task: Task) -> Self {
         let mut key = [0u8; 32];
-        getrandom::getrandom(&mut key).expect("getrandom key");
+        getrandom::fill(&mut key).expect("getrandom key");
         Self {
-            aes: Aes256Gcm::new(GenericArray::from_slice(&key)),
+            aes: Aes256Gcm::new(&key.into()),
             task,
         }
     }
@@ -91,8 +91,8 @@ impl Cipher {
     /// AES-256-GCM seal of `data` → `nonce ‖ ciphertext ‖ tag` (one alloc).
     fn aes_seal(&self, data: &[u8]) -> Vec<u8> {
         let mut nonce_bytes = [0u8; NONCE_LEN];
-        getrandom::getrandom(&mut nonce_bytes).expect("getrandom nonce");
-        let nonce = GenericArray::from_slice(&nonce_bytes);
+        getrandom::fill(&mut nonce_bytes).expect("getrandom nonce");
+        let nonce = Nonce::<Aes256Gcm>::from(nonce_bytes);
 
         let mut out = Vec::with_capacity(NONCE_LEN + data.len() + TAG_LEN);
         out.extend_from_slice(&nonce_bytes);
@@ -101,7 +101,7 @@ impl Cipher {
         // GHASH tag separately so the nonce prefix stays unencrypted.
         let tag = self
             .aes
-            .encrypt_in_place_detached(nonce, b"", &mut out[NONCE_LEN..])
+            .encrypt_inout_detached(&nonce, b"", (&mut out[NONCE_LEN..]).into())
             .expect("aes-gcm encrypt");
         out.extend_from_slice(tag.as_slice());
         out
@@ -109,12 +109,12 @@ impl Cipher {
 
     fn aes_open(&self, blob: &[u8]) -> Vec<u8> {
         assert!(blob.len() > OVERHEAD, "ciphertext too short for nonce+tag");
-        let nonce = GenericArray::from_slice(&blob[..NONCE_LEN]);
+        let nonce: Nonce<Aes256Gcm> = blob[..NONCE_LEN].try_into().expect("nonce slice");
         let ct_end = blob.len() - TAG_LEN;
         let mut pt = blob[NONCE_LEN..ct_end].to_vec();
-        let tag = GenericArray::from_slice(&blob[ct_end..]);
+        let tag: &Tag<Aes256Gcm> = blob[ct_end..].try_into().expect("tag slice");
         self.aes
-            .decrypt_in_place_detached(nonce, b"", &mut pt, tag)
+            .decrypt_inout_detached(&nonce, b"", (&mut pt[..]).into(), tag)
             .expect("aes-gcm decrypt");
         pt
     }
