@@ -164,10 +164,33 @@ youpipe matches `spawn_blocking`; the failure mode is a pool-sizing problem,
 not a framework one. Alternatively use `.stage_async()` when the wait can
 `.await` ([tuning](tuning.md)).
 
-## TokioPool: share the async runtime
+## TokioPool: the async runtime is recycled
 
-Without `with_async_pool`, each `.run()` builds a tokio runtime lazily on
-first use and drops it at the end (~ms). Share one across runs instead:
+Without `with_async_pool`, each `.run()` takes the runtime from a
+process-wide recycling cache keyed by `async_workers`: the first run of a
+size builds the runtime, every later run clones the handle, and a finished
+run parks its runtime instead of tearing down its threads. A 32-worker build
+costs ~810 µs — most of a small async batch's wall clock — so this is what
+makes the async 1K/10K rows measure the engine (100K rows were already
+amortized).
+
+Recycling rules:
+
+* At most 2 recent worker counts stay parked; anything evicted drops its
+  runtime for real.
+* A parked runtime's worker threads stay alive (idle, parked — no CPU) until
+  eviction, `TokioPool::clear_cached_pools()` (joins them, returns the count;
+  call it for strict thread-count budgeting, teardown or tests), or process
+  exit — where the OS tears them down with the process, exactly like today's
+  abandoned tasks on `exit()`. No static destructor runs and tokio needs no
+  shutdown hook for a parked runtime.
+* `YOUPIPE_ASYNC_POOL_CACHE=0` disables the reuse (per-`run()` build).
+* Concurrent anonymous runs of one size share the parked runtime — the same
+  semantics as two callers attaching one pool via `with_async_pool`: the
+  thread budget is shared, not multiplied.
+
+An explicit pool is still the best form when the runtime's lifetime must be
+under your control (e.g. you spawn your own tasks onto it):
 
 ```rust
 use youpipe::prelude::*;
@@ -183,10 +206,10 @@ let r2 = batch_b.stream().with_async_pool(pool)
     .run();
 ```
 
-`TokioPool::build(n)` pins the worker count; `TokioPool::new(handle)`
-wraps an externally-managed runtime (you keep the `Runtime` alive). If
-runtime construction can fail and `.run()`'s panic is unacceptable, use
-`.try_run()`.
+`TokioPool::build(n)` pins the worker count and always builds (it bypasses
+the cache); `TokioPool::new(handle)` wraps an externally-managed runtime (you
+keep the `Runtime` alive). If runtime construction can fail and `.run()`'s
+panic is unacceptable, use `.try_run()`; a failed build is never parked.
 
 ## Separate pools: CPU isolation from IO
 

@@ -108,8 +108,10 @@ non-tokio backend slots in as one more `AsyncRuntime` impl without touching
 is generic over the backend so every `spawn` / `block_on` monomorphises to the
 concrete type — zero virtual dispatch. Sync-only chains never instantiate `R`,
 so the abstraction is free for them. Callers attach a managed runtime via
-`.with_async_pool` (changing `R` to the pool's type) or let the pipeline build
-a transient one per `run()` call.
+`.with_async_pool` (changing `R` to the pool's type) or let the pipeline draw
+the backend's default runtime, which is recycled process-wide by worker count
+(`AsyncRuntime::build_default`; see
+[advanced/pools.md](../advanced/pools.md#tokiopool-the-async-runtime-is-recycled)).
 
 The old `Handle::enter` TLS guard was dropped entirely: `Handle::spawn` needs
 no current-runtime context, and a future backend whose context mechanism has no
@@ -144,7 +146,7 @@ crates/youpipe/src/
 ├── executor/
 │   ├── compute/      # st3 work-stealing CPU thread pool
 │   │   ├── mod.rs        # Re-exports, MAX_COMPUTE_WORKERS
-│   │   ├── pool_cache.rs # Recycling cache for transient ComputePool::new pools
+│   │   ├── pool_cache.rs # `ComputePool::new` instantiation of the parked-handle cache
 │   │   └── worker.rs     # ComputePool: Injector/Stealer/sleep counters wake/graceful shutdown/join
 │   └── mod.rs
 ├── graph/            # Runtime DAG engine (graph()): builder, validation, per-node executors
@@ -169,7 +171,8 @@ crates/youpipe/src/
 │   └── mod.rs
 ├── runtime/          # Pluggable async-runtime backend for streaming .stage_async
 │   ├── mod.rs        # AsyncRuntime trait, NoRuntime, DefaultRuntime alias
-│   └── tokio.rs      # TokioPool (tokio::runtime::Handle wrapper)
+│   ├── tokio.rs      # TokioPool (tokio::runtime::Handle wrapper)
+│   └── tokio_cache.rs # Process-wide recycling of the default-built runtimes
 ├── state/            # Ordered output & streaming execution
 │   ├── reorder.rs    # ReorderBuffer<T> (bitmask slot array for restoring ordered output)
 │   ├── fence.rs      # FenceBarrier<T> (configurable chunk_size barrier)
@@ -180,6 +183,8 @@ crates/youpipe/src/
 │   └── mod.rs
 ├── sync/             # Synchronization primitives
 │   └── cancel.rs     # CancellationToken (Arc<AtomicBool>)
+├── parked.rs         # Process-wide LRU of parked handles: the shared acquire/clear
+│                     #   protocol behind pool_cache.rs and runtime/tokio_cache.rs
 ├── pool/             # Rayon-style work-stealing scheduler core
 │   ├── registry.rs   # Registry, WorkerThread, find_work, steal
 │   ├── sleep.rs      # AtomicCounters sleep/wake governance

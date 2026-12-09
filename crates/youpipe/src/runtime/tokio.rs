@@ -10,7 +10,9 @@ use super::AsyncRuntime;
 /// pool's lifetime) and only the `Handle` is duplicated per clone.
 ///
 /// Construct via [`TokioPool::new`] (wrap an externally-managed runtime) or
-/// [`TokioPool::build`] (build + own a private runtime).
+/// [`TokioPool::build`] (build + own a private runtime). Pipelines that attach
+/// no pool get their runtime from [`AsyncRuntime::build_default`], which parks
+/// the built runtime in a process-wide cache (see [`Self::clear_cached_pools`]).
 #[derive(Clone)]
 pub struct TokioPool {
     /// `Some` when this pool owns the runtime (constructed via [`build`]);
@@ -64,11 +66,28 @@ impl TokioPool {
     /// count from the cached [`available_parallelism`](std::thread::available_parallelism)
     /// value (see `crate::num_cpus`; clamped to ≥ 4 on failure).
     ///
+    /// Always builds: this is the explicit constructor for a pool the caller
+    /// attaches via `with_async_pool`. The recycling cache only serves the
+    /// anonymous `run()` path ([`AsyncRuntime::build_default`]).
+    ///
     /// # Errors
     ///
     /// Returns `io::Error` if the tokio runtime cannot be built.
     pub fn build_default() -> std::io::Result<Self> {
         Self::build(crate::num_cpus())
+    }
+
+    /// Drop every parked default-built runtime, joining its worker threads.
+    /// Returns how many runtimes were dropped.
+    ///
+    /// The recycling cache parks a finished anonymous run's runtime instead of
+    /// tearing down `async_workers` threads, so they stay resident for the next
+    /// run (see [`AsyncRuntime::build_default`]). Call this to reclaim them —
+    /// thread-count budgeting, teardown, tests. `YOUPIPE_ASYNC_POOL_CACHE=0`
+    /// disables the reuse entirely.
+    #[must_use]
+    pub fn clear_cached_pools() -> usize {
+        super::tokio_cache::clear()
     }
 
     /// The underlying tokio handle. Useful for callers that need direct tokio
@@ -96,7 +115,9 @@ fn is_nested_runtime_panic(payload: &(dyn std::any::Any + Send)) -> bool {
 
 impl AsyncRuntime for TokioPool {
     fn build_default(workers: usize) -> std::io::Result<Self> {
-        Self::build(workers)
+        // Recycled by worker count: an anonymous `run()` pays one build per
+        // size instead of one per call (see `tokio_cache`).
+        super::tokio_cache::acquire(workers)
     }
 
     fn parallelism(&self) -> usize {

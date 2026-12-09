@@ -2114,7 +2114,8 @@ pub struct StreamCtx<'a, R: AsyncRuntime = DefaultRuntime> {
     /// Without this cache every `acquire_async()` call (one per async stage
     /// plus one per sync→async bridge) would build a *fresh* runtime (~ms
     /// each), silently wrecking small workloads. One runtime is built on
-    /// first use and reused for the whole `run()`.
+    /// first use and reused for the whole `run()`; the backend itself recycles
+    /// the built runtime across runs ([`AsyncRuntime::build_default`]).
     ///
     /// Stored as `io::Result` (not just the pool) so a construction failure
     /// is reported identically to every caller — `OnceLock::get_or_init`
@@ -2358,9 +2359,10 @@ impl<R: AsyncRuntime> StreamCtx<'_, R> {
     ///
     /// - If the caller attached a pool via `with_async_pool`, hand back a cheap clone (the
     ///   backend's `Clone` is `Arc`/`Handle`-refcounted).
-    /// - Otherwise build one lazily on first call via [`AsyncRuntime::build_default`] and cache it
-    ///   in [`StreamCtx::cached_pool`] so subsequent calls in the same `run()` reuse the same
-    ///   runtime instead of paying the construction cost again.
+    /// - Otherwise the run's lazily built runtime ([`AsyncRuntime::build_default`]) — which is
+    ///   itself recycled from the process-wide cache keyed by `async_workers`, so the second and
+    ///   later runs clone a handle instead of spawning the runtime's threads (see
+    ///   `TokioPool::clear_cached_pools` for the lifetime contract).
     #[cfg(feature = "tokio-runtime")]
     pub fn acquire_async(&self) -> std::io::Result<R> {
         if let Some(p) = &self.async_pool {

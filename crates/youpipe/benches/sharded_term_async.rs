@@ -33,7 +33,10 @@
 //!   non-terminal channels).
 //!
 //! `cheap` (x+1) is the channel-dominated read; `cpu` (50 mul-adds inside
-//! the future) shows whether the effect survives realistic stages.
+//! the future) shows whether the effect survives realistic stages. Sizes are
+//! 1K / 10K / 100K: the 10K size is the transition band where a per-run
+//! fixed cost (e.g. the default async runtime build, `YOUPIPE_ASYNC_POOL_CACHE`)
+//! is partially amortized.
 
 mod common;
 
@@ -61,7 +64,7 @@ static CANCEL: LazyLock<CancellationToken> = LazyLock::new(CancellationToken::ne
 fn main() {
     common::init();
     let mut builder = RegistryBuilder::new();
-    for size in [1_000usize, 100_000] {
+    for size in [1_000usize, 10_000, 100_000] {
         let n = size as u64;
         let data = move || (0..n).collect::<Vec<u64>>();
         builder = builder

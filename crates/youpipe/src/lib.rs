@@ -75,6 +75,7 @@ pub mod executor;
 pub mod graph;
 pub mod handoff;
 pub(crate) mod knob;
+pub(crate) mod parked;
 #[cfg(feature = "perrun-probe")]
 pub mod perrun_probe;
 pub(crate) mod pool;

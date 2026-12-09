@@ -813,3 +813,73 @@ mechanism). Nothing regressed; the shape is collector-paced (`drain_unordered_as
 = 97.6 % of wall), so the driver-side saving shows up as CPU headroom on the
 runtime workers, not as wall clock. Kept: it removes duplicated work at no
 measured cost.
+
+## Default async runtime recycling (2026-12-09)
+
+An anonymous `run()` (no `with_async_pool`) built and dropped a whole tokio
+multi-thread runtime per call. Attribution (same-binary A/B, the
+`YOUPIPE_ASYNC_POOL_CACHE` knob off vs on, 2 rounds × 2 sides, one fresh
+process per side per round, `taskset -c 1-31 --precision 2 --min-samples 16
+--max-time 8s --no-resume`): the rows pay it inside the timed region, and the
+recycling cache removes it — `sharded_term_async` (`benches/sharded_term_async.rs`
+now carries the 10K transition size):
+
+| row | off (per-`run()` build) | on (recycled) | Δ |
+| --- | --- | --- | --- |
+| `async0_cheap/1000` | 965.4 µs | 191.9 µs | −80.1 % |
+| `async0_cheap/10000` | 2054.2 µs | 1438.2 µs | −30.0 % |
+| `async0_cheap/100000` | 16.21 ms | 13.45 ms | −17.0 % |
+| `async1_cheap/1000` | 900.3 µs | 81.5 µs | −90.9 % |
+| `async1_cheap/10000` | 2024.3 µs | 1487.3 µs | −26.5 % |
+| `async1_cheap/100000` | 18.58 ms | 16.11 ms | −13.3 % |
+| `async1_cpu/1000` | 903.7 µs | 82.5 µs | −90.9 % |
+| `async1_cpu/10000` | 2016.3 µs | 1524.0 µs | −24.4 % |
+| `async1_cpu/100000` | 18.46 ms | 16.34 ms | −11.5 % |
+| `async1_ordered_cpu/1000` | 928.8 µs | 81.5 µs | −91.2 % |
+| `async1_ordered_cpu/10000` | 2063.2 µs | 1530.6 µs | −25.8 % |
+| `async1_ordered_cpu/100000` | 18.62 ms | 16.72 ms | −10.2 % |
+
+Both rounds agree per id (spreads <1.5 % on the on side, <4 % on the off side).
+The 1K rows drop to the engine's own ~82 µs — before this, ~810 µs of every
+small async row was runtime construction, and any async-stage effect of ~100 µs
+read as +13 % instead of doubling the engine row. The 100K rows are not
+unchanged as the earlier attribution predicted: they also pay the build (~800 µs)
+plus the teardown (32-thread join) out of 16–19 ms, i.e. −10…−17 %.
+
+Controls (same protocol, `--max-time 3s --min-samples 8`): `io_async_pure/*` −1.6…+0.7 %
+(its benches attach a process-static `TokioPool` already, so the cache is
+bypassed), `mixed_load/youpipe_stream_cpu` −3.6 / +0.4 % on a 10/80 µs row (layout
+noise), `mixed_load/rayon_par_iter` −2.9/−0.8 %, `tokio_spawn_blocking_cpu`
++0.9/+1.0 % — no leakage into sync streaming or caller-managed pools.
+
+### The 24 µs "replayed baseline arm" was a harness pairing artifact
+
+The previous lane read a 90 µs candidate against a 24 µs replayed-baseline arm
+and non-monotone deltas across the four rows while a manual
+`--bench <id>` child of the same binary read the expected 90 µs. Reproduced
+here; it is tourbillon's baseline resolution, not an engine effect:
+
+- The history store is **workspace-global and shared across linked git
+  worktrees** (`<user cache>/tourbillon/workspaces/<main-repo-key>`), so
+  `--compare latest` names the newest completed run **of any bench target in the
+  repository**, including a concurrent lane's run in another worktree. When it
+  resolves another target's run, the baseline plan holds that target's ids: rows
+  come back as `added`/`removed` (observed: a baseline plan of `sharded_term/*`
+  rows against the `sharded_term_async` candidate) instead of a comparison.
+- When the resolved run does hold the id but was recorded under different
+  measurement flags, tourbillon silently degrades to `LoadedCrossSession`
+  ("baseline config differs: … a cross-session delta mixes two configs") and
+  pairs stored sample batches against the candidate's fresh run. That pairing
+  measures neither arm's per-iteration time on the current workload — the first
+  run of this campaign read a ~20 ms "baseline" for a 900 µs row this way, and
+  `--worker-env` has no effect in that fallback (the candidate side is the
+  parent's own fresh run, knob off), which is why the cache looked inactive.
+- A manual `--bench <id>` child has no baseline arm at all, so it reads the
+  engine number (90 µs) while the comparison table reports the artifact.
+
+Re-run protocol: pin the baseline by fingerprint (`--compare <fp>`, i.e. the
+run recorded under the same flags and tracked env), never `latest`, whenever
+other lanes or bench targets share the workspace; `--json` names the mode
+(`replay_interleave` vs `loaded_cross_session`) and `baseline_config_differs`.
+The readings above are interleaved fresh-process solo runs per side, which is
+the same-binary A/B without the baseline-resolution layer.

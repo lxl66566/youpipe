@@ -641,8 +641,10 @@ whose channel-close releases the collector, so the payload is always
 observed.
 
 A managed runtime may be attached via `.with_async_pool(...)` and reused across
-runs; otherwise a transient runtime is built per call (simpler, but pays
-~ms runtime construction each time — avoid inside tight loops).
+runs; otherwise the run draws one from the backend's process-wide recycling
+cache (`TokioPool`'s, keyed by `async_workers`): the first run of a size builds
+it, later runs clone the handle and a finished run parks it instead of tearing
+its threads down (see [advanced/pools.md](../advanced/pools.md#tokiopool-the-async-runtime-is-recycled)).
 
 ### `ScopedPipe` — Non-`'static` Pipeline
 

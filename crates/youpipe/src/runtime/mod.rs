@@ -47,10 +47,17 @@ pub trait AsyncRuntime: Clone + Send + Sync + 'static {
     /// via `with_async_pool`. For [`NoRuntime`] this panics — it must never be
     /// reached for a sync-only chain (no `.stage_async(..)`).
     ///
+    /// Ownership: the returned handle is recycled from a process-wide cache
+    /// keyed by `workers`, so an anonymous `run()` pays one runtime build per
+    /// size instead of one per call, and a finished run parks its runtime
+    /// (`workers` idle threads) instead of tearing it down. See
+    /// `TokioPool::clear_cached_pools` for the reclaim path and the lifetime
+    /// contract.
+    ///
     /// # Errors
     ///
     /// Returns `io::Error` if the runtime cannot be constructed (e.g. OS thread
-    /// / resource limits).
+    /// / resource limits). Failures are not cached.
     fn build_default(workers: usize) -> std::io::Result<Self>;
 
     /// Number of worker threads polling spawned tasks. An async stage
@@ -142,6 +149,9 @@ impl AsyncRuntime for NoRuntime {
 
 #[cfg(feature = "tokio-runtime")]
 mod tokio;
+
+#[cfg(feature = "tokio-runtime")]
+mod tokio_cache;
 
 #[cfg(feature = "tokio-runtime")]
 pub use self::tokio::TokioPool;
