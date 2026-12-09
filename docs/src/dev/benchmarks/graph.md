@@ -288,7 +288,9 @@ constructions per `with_fence` run (feeder + mid rings + 32 terminal
 shards). Net: a small real regression on the stream shapes it targeted,
 noise on the graph side. The knob stays default-off (the A/B vehicle
 and the fork's reset surface are kept — both miri-clean); the @1K
-assembly residual remains owned by per-job pool submission.
+assembly residual remains owned by per-job pool submission
+(re-attributed 2026-12-09, see "Per-run job dispatch attribution"
+below).
 
 ## Async claim batch scoped off the graph fan-in (2026-11-16)
 
@@ -317,3 +319,34 @@ the claim arm only for intakes whose batch form amortizes a shared cursor
 run; fallback intakes keep the historical per-item claims verbatim
 (`drive_gate_keeps_fallback_intakes_on_per_item_claims` pins the
 discriminating cancel-granularity probe).
+
+## Per-run job dispatch attribution (2026-12-09)
+
+A `chain` @1K run (4 nodes, 3 edges) dispatches 32 pool jobs as **4 batches** — 1 source feeder, 15+15 node workers, 1 sink — and the submission of each batch is a single injector operation, not a per-job one: `GraphCore::dispatch_jobs` → `ComputePool::submit_batch` → `Registry::inject_batch` (`push_n` reserves the batch with one tail CAS per ≤31-slot segment and `Sleep::new_injected_jobs` scans the sleep mask once). Temporary `Instant` probes on `run_graph` (removed after the study; 300–500 runs per read, `taskset 1-31`, medians per run) split the per-run machinery:
+
+| member | per run | note |
+| ------ | ------- | ---- |
+| submission total | 4.4–8.6 µs | `dispatch_jobs` wall time for all 4 batches |
+| `injector push_n` | 3.4–5.9 µs | per-slot `fetch_or(WRITE, Release)` publish + segment reserve |
+| wake scan (`new_injected_jobs`) | 0.2–2.1 µs | 4 scans/run; the first carries the parked-worker futex wakes |
+| per-job wrapper (`HeapJob::new` + 3 `Arc` clones) | 0.2–0.7 µs | the whole box-and-clone slice |
+| `DoneCounter::dec` | 1.8–7.5 µs | 32 lock round-trips on one mutex-guarded count |
+
+Both follow-up levers stayed under the 2 % floor and left no code behind: a per-batch `Box<[F]>` job representation was falsified by attribution (it only moves the ≤0.7 µs box allocation), and the atomic `DoneCounter` (one `fetch_sub` per job, the mutex taken only on the zero crossing and by a parking waiter) was implemented, tested and reverted after reading `graph_shapes/chain_cpu/1000/graph` **−0.00 % [±0.698 %]** with the `.../stream` control at −0.41 % [±0.42 %] — the per-job decrements overlap the drain, only the last gates `done.wait()`. Numbers, mechanism and reopen conditions in [dead-ends.md](../dead-ends.md). The dispatch mass that does exist (`push_n`'s per-slot publish) is injector-fork mechanism, not reachable from `graph/`, and the per-node batching it already uses is the maximum the execution-overlap constraint allows (cross-node batching was falsified 2026-11-05 in "Per-run assembly attribution").
+
+## Deep fan-in async caliber (2026-12-09)
+
+`graph_shapes` gained `fanin_async8_{cpu,cheap}_graph` (@1K/100K): the `fanin_async_*` shape with eight `source_async` feeders into one `node_async`, i.e. 8n items per iteration (800K at the @100K anchor, 4× the n=2 twin). The n=2 ids bound every per-open-input cost at ~0.7 ns/item — two orders under the 2 % action floor ([dead-ends.md](../dead-ends.md), fan-in ready-bit entry) — while the fan-in intake's scans (`AsyncFanIn::poll_claim`, `graph/async_exec.rs`) walk every open input, so their share was expected to scale with the fan-in depth (the measurement below falsifies the per-item scaling). This is the caliber for exactly those per-input members; the n=2 rows stay registered as the shallow-drift controls.
+
+Measured with it (2026-12-09): the todo item's single-walk `AsyncFanIn::poll_claim` refactor (drop the `round()` pre-pass ahead of the waker-armed scan) was implemented, A/B'd and **reverted** — it never leaves the noise band. Replay-interleave A/B (`--compare <pre-change fp> --no-resume`, one baseline binary per pre-change tree, 32 cores, `taskset 1-31`, two sessions in fresh processes):
+
+| id | session A | session B |
+| --- | -------- | --------- |
+| `fanin_async8_cpu_graph/100000` | +0.07 % [−0.64,+0.78] (204.7 ms) | −1.01 % [−1.96,−0.03] (208.9 ms) |
+| `fanin_async8_cheap_graph/100000` | −0.31 % [−1.75,+1.12] (204.0 ms) | −0.07 % [−1.08,+0.94] (206.6 ms) |
+| drift controls @100K, session B | — | `chain_async_*` +0.35/−0.99, `diamond_*` +0.32/−0.26, `fanin_cheap_graph` −0.28, `fanout_async_*` −1.73/−0.73 |
+| `fanin_async8_*/1000` | cpu −1.38, cheap +9.8 | cpu −13.3, cheap +1.4 |
+
+The @1K rows are the fixed lazy-runtime-build cells (12–69 % spreads, one draw each); session A's `fanin_cheap_graph/100000` control flipped into that id's documented bimodal slow mode (+34 % on 4 pairs) and session B re-read it at −0.28 %, which is why session B carries the control row.
+
+Attribution of the absent effect (hotpath, `hotpath-profile graph-fanin8-async 100000 5` — the 8-source twin added next to the existing `graph-fanin-async` scenario, one process per scenario): `AsyncReceiver::try_recv` 6.10 M calls = **1.53/item before, 5.94 M = 1.49/item after**; the n=2 control reads 1.05/item and the n=1 `graph-chain-async` 1.00/item. The removed pre-pass was therefore worth **0.04 calls/item** (≈0.4 ns at the probe's 10 ns p50, ~0.2 % of a 255 ns/item row): it returns at the first ready input, so only an all-empty poll duplicates the full walk, and park episodes per admitted item do not grow with the fan-in depth. The remaining 0.5 calls/item over the n=1 control belong to the refill round (`try_claim`), which the refactor keeps. Numbers, mechanism and the reopen condition in [dead-ends.md](../dead-ends.md).

@@ -23,6 +23,7 @@
 //!
 //! # graph engine, async data plane (see run_graph_fanin_async):
 //! cargo run --release -p youpipe-bench --bin hotpath-profile --features hotpath -- graph-fanin-async 100000 10
+//! cargo run --release -p youpipe-bench --bin hotpath-profile --features hotpath -- graph-fanin8-async 100000 5
 //! cargo run --release -p youpipe-bench --bin hotpath-profile --features hotpath -- graph-chain-async 100000 10
 //! ```
 //!
@@ -111,7 +112,11 @@ fn main() {
         },
         Some("graph-fanin-async") => {
             let (size, iters) = size_iters(&args, 1_000_000, 10);
-            run_graph_fanin_async(size, iters);
+            run_graph_fanin_async(size, iters, 2);
+        },
+        Some("graph-fanin8-async") => {
+            let (size, iters) = size_iters(&args, 1_000_000, 10);
+            run_graph_fanin_async(size, iters, 8);
         },
         Some("graph-chain-async") => {
             let (size, iters) = size_iters(&args, 1_000_000, 10);
@@ -312,8 +317,11 @@ fn run_stream_engine_async(size: usize, iters: usize) {
 /// open input per `try_claim`/`poll_claim`) against the send/deliver probes
 /// on the same hotpath report. `graph-fanin-async` mirrors
 /// `fanin_async_cheap_graph` (two `source_async` into one `node_async`,
-/// instant futures); `graph-chain-async` is the single-input control where
-/// the round walk is one `try_recv` deep.
+/// instant futures); `graph-fanin8-async` is the same shape with eight
+/// sources (mirrors `fanin_async8_cheap_graph`) — per-open-input costs scale
+/// with its input count, the n=2 twin bounds them below the action floor;
+/// `graph-chain-async` is the single-input control where the round walk is
+/// one `try_recv` deep.
 fn counter_source(
     v: Vec<u64>,
 ) -> impl Fn() -> std::future::Ready<Option<u64>> + Send + Sync + 'static {
@@ -325,25 +333,25 @@ fn counter_source(
     }
 }
 
-fn run_graph_fanin_async(size: usize, iters: usize) {
+fn run_graph_fanin_async(size: usize, iters: usize, sources: usize) {
     let data: Vec<u64> = (0..size as u64).collect();
     for _ in 0..iters {
-        let v1 = data.clone();
-        let v2 = data.clone();
         let total = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let acc = std::sync::Arc::clone(&total);
         let mut g = graph();
-        let s1 = g.source_async("s1", counter_source(v1));
-        let s2 = g.source_async("s2", counter_source(v2));
         let m = g.node_async("m", |x: u64| async move { black_box(x.wrapping_add(1)) });
+        for k in 0..sources {
+            let s = g.source_async(format!("s{k}"), counter_source(data.clone()));
+            g.edge(s, m);
+        }
         let out = g.sink("out", move |x: u64| {
             acc.fetch_add(x, std::sync::atomic::Ordering::Relaxed);
         });
-        g.edge(s1, m).edge(s2, m).edge(m, out);
+        g.edge(m, out);
         g.run();
         black_box(total.load(std::sync::atomic::Ordering::Relaxed));
     }
-    println!("ran graph-fanin-async size={size} iters={iters}");
+    println!("ran graph-fanin-async size={size} iters={iters} sources={sources}");
 }
 
 fn run_graph_chain_async(size: usize, iters: usize) {

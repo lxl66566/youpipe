@@ -20,7 +20,10 @@
 //!   feeders into one `node_async` (default task fan-out), so the consumer population parks in
 //!   `AsyncFanIn::anchor`'s any-of-N combinator on every empty-input gap — the regime the
 //!   per-episode anchor allocation (todo #32) is visible in. `cpu` vs `cheap` pairs the
-//!   channel/park-dominated read with the amortized one.
+//!   channel/park-dominated read with the amortized one. `fanin_async8_*_graph` is the same shape
+//!   with eight inputs: the intake walk over the node's input rings scales with the fan-in depth,
+//!   so the deep id is the caliber for levers whose cost is per open input (the `round()` /
+//!   waker-armed scan overlap, todograph `graph-fanin-poll-double-walk`).
 //! * `fanout_async_*_graph` — graph-only async broadcast delivery: one `source_async` feeder into a
 //!   `node_async_broadcast` feeding two sinks, so every item pays `AsyncBroadcast::deliver`'s k-1
 //!   clones + k awaited `send_cached`s (k=2: one clone, two per-edge sends) with no fan-in poll in
@@ -58,6 +61,10 @@ use youpipe::{CancellationToken, graph, stream};
 /// Per-item CPU cost of each cpu node, aligned with `mixed_load`'s
 /// `youpipe_stream_cpu` anchor (50 mul-add rounds ≈ tens of ns).
 const CPU_ITERS: u32 = 50;
+
+/// Input count of the deep fan-in async ids: the per-open-input scan cost of
+/// `AsyncFanIn::poll_claim` is what those ids exist to resolve.
+const FANIN_DEEP_SOURCES: usize = 8;
 
 fn cpu_work(x: u64) -> u64 {
     let mut r = x;
@@ -193,22 +200,21 @@ fn counter_source(
     }
 }
 
-/// Two async sources (n items each) fanned into one async node: the async
-/// twin of [`run_fanin_graph`]'s fair fan-in. The node's driver tasks
-/// (`min(io_concurrency, runtime workers)` by default — `io_concurrency`
-/// per-slot tasks only under `YOUPIPE_ASYNC_MUX=0`) contend for two
-/// rings, so woken drivers mostly find both empty and re-park in
-/// `AsyncFanIn::poll_claim`'s any-of-N poll — the park-heavy regime the
-/// waker registration cost (todo #32) lives in. Each `g.run()` also
-/// lazily builds the async runtime backend, a fixed cost the @1K rows
-/// carry on top of the per-item path.
+/// One async source per element of `sources` (n items each), all fanned into
+/// one async node: the async twin of [`run_fanin_graph`]'s fair fan-in. The
+/// node's driver tasks (`min(io_concurrency, runtime workers)` by default —
+/// `io_concurrency` per-slot tasks only under `YOUPIPE_ASYNC_MUX=0`) contend
+/// for `sources.len()` rings, so woken drivers mostly find every input empty
+/// and re-park in `AsyncFanIn::poll_claim`'s any-of-N poll — the park-heavy
+/// regime the waker registration cost (todo #32) lives in, and the one whose
+/// per-input scan cost grows with the input count. Each `g.run()` also lazily
+/// builds the async runtime backend, a fixed cost the @1K rows carry on top of
+/// the per-item path.
 #[cfg(feature = "tokio-runtime")]
-fn run_fanin_async_graph(v1: Vec<u64>, v2: Vec<u64>, cheap: bool) -> u64 {
+fn run_fanin_async_graph(sources: Vec<Vec<u64>>, cheap: bool) -> u64 {
     let total = Arc::new(AtomicU64::new(0));
     let acc = Arc::clone(&total);
     let mut g = graph();
-    let s1 = g.source_async("s1", counter_source(v1));
-    let s2 = g.source_async("s2", counter_source(v2));
     let m = g.node_async("m", move |x: u64| async move {
         if cheap {
             bump(x)
@@ -216,10 +222,14 @@ fn run_fanin_async_graph(v1: Vec<u64>, v2: Vec<u64>, cheap: bool) -> u64 {
             bb(cpu_work(x))
         }
     });
+    for (k, v) in sources.into_iter().enumerate() {
+        let s = g.source_async(format!("s{k}"), counter_source(v));
+        g.edge(s, m);
+    }
     let out = g.sink("out", move |x: u64| {
         acc.fetch_add(x, Ordering::Relaxed);
     });
-    g.edge(s1, m).edge(s2, m).edge(m, out);
+    g.edge(m, out);
     g.run();
     total.load(Ordering::Relaxed)
 }
@@ -289,6 +299,11 @@ fn run_fanout_async_graph(v: Vec<u64>, cheap: bool) -> u64 {
     }
     g.run();
     total.load(Ordering::Relaxed)
+}
+
+#[cfg(feature = "tokio-runtime")]
+fn fanin_async_setup(n: u64, sources: usize) -> impl FnOnce() -> Vec<Vec<u64>> + 'static {
+    move || (0..sources).map(|_| (0..n).collect::<Vec<u64>>()).collect()
 }
 
 fn main() {
@@ -369,9 +384,19 @@ fn main() {
                 .bench(common::elements(
                     tourbillon::bench_with_setup_mut(
                         &common::id(&format!("graph_shapes/fanin_async_{tag}_graph"), size),
-                        move || ((0..n).collect::<Vec<u64>>(), (0..n).collect::<Vec<u64>>()),
-                        move |(v1, v2): (Vec<u64>, Vec<u64>)| {
-                            bb(run_fanin_async_graph(v1, v2, cheap));
+                        fanin_async_setup(n, 2),
+                        move |sources: Vec<Vec<u64>>| {
+                            bb(run_fanin_async_graph(sources, cheap));
+                        },
+                    ),
+                    n,
+                ))
+                .bench(common::elements(
+                    tourbillon::bench_with_setup_mut(
+                        &common::id(&format!("graph_shapes/fanin_async8_{tag}_graph"), size),
+                        fanin_async_setup(n, FANIN_DEEP_SOURCES),
+                        move |sources: Vec<Vec<u64>>| {
+                            bb(run_fanin_async_graph(sources, cheap));
                         },
                     ),
                     n,
