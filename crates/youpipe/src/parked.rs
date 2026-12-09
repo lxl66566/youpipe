@@ -186,7 +186,10 @@ mod tests {
 /// unique-key assertion.
 #[cfg(all(test, loom))]
 mod loom_tests {
-    use std::sync::{Arc, Weak};
+    use std::{
+        convert::Infallible,
+        sync::{Arc, Weak},
+    };
 
     use youpipe_sys::{AtomicUsize, Ordering};
 
@@ -259,7 +262,7 @@ mod loom_tests {
                 let thread_ids = Arc::clone(&ids);
                 threads.push(loom::thread::spawn(move || {
                     acquire_from(&*thread_cache, 3, |_| {
-                        Ok(Probe::new(
+                        Ok::<_, Infallible>(Probe::new(
                             thread_ids.fetch_add(1, Ordering::Relaxed),
                             &thread_cache,
                         ))
@@ -308,8 +311,10 @@ mod loom_tests {
             for k in [10, 11, 12] {
                 let thread_cache = Arc::clone(&cache);
                 threads.push(loom::thread::spawn(move || {
-                    acquire_from(&*thread_cache, k, |key| Ok(Probe::new(key, &thread_cache)))
-                        .unwrap()
+                    acquire_from(&*thread_cache, k, |key| {
+                        Ok::<_, Infallible>(Probe::new(key, &thread_cache))
+                    })
+                    .unwrap()
                 }));
             }
             for thread in threads {
@@ -348,7 +353,7 @@ mod loom_tests {
                 let acquirer_cache = Arc::clone(&cache);
                 acquirers.push(loom::thread::spawn(move || {
                     acquire_from(&*acquirer_cache, k, |key| {
-                        Ok(Probe::new(key, &acquirer_cache))
+                        Ok::<_, Infallible>(Probe::new(key, &acquirer_cache))
                     })
                     .unwrap()
                 }));
