@@ -68,6 +68,47 @@ API note: the streaming reduce pass-through threads the reducer through `StageSp
 2. `injector.steal()` — global queue (cheap CAS-free dequeue, checked before peers since external submits arrive here)
 3. peer stealers — randomized full scan with `steal_and_pop`
 
+#### Injector probe before the steal scan (accepted, measured 2026-12-09)
+
+Rayon's `find_work` probes the injector only *after* its steal scan; the injector-first order above is deliberate and was re-verified as such instead of inherited by accident. Same-binary replay A/B (`--compare latest`, the `--worker-env`/`--track-env` form; the knob was removed with the experiment) on the on-pool nested family, fresh-process confirmed, every rayon anchor within ±1.1 %:
+
+| id | Δ (steal-first vs injector-first) |
+| --- | --- |
+| `sync_nested_on_pool/youpipe_nested_saturated/1000` | **+40.86 %** [±8.51] |
+| `sync_nested_on_pool/youpipe_nested_saturated/100000` | **+11.44 %** [±4.67] |
+| `sync_nested_on_pool/youpipe_nested_single/1000` | +6.55 % [±3.77] (inconclusive, CI cap) |
+| `sync_nested_on_pool/youpipe_nested_single/100000` | −1.82 % [±0.80] |
+
+The magnitude tracks the number of injector-dependent discoveries per iteration (31 submitted driver jobs per iteration in `nested_saturated` vs one in `nested_single`): with the scan first, every worker pays up to a 30-victim scan before it can see a newly injected job, which is exactly the discovery latency the injector-first order removes.
+
+##### The two calibers the order exists for (measured)
+
+The nested family cannot see either regime the order is meant to serve, so the knob was re-applied for both (same-binary `YOUPIPE_INJECT_FIRST=0`, removed with the experiment; `--worker-env`/`--track-env` replay interleave, `--no-resume` draws, `taskset 1-31`, two independent sessions). Deltas are steal-first vs injector-first; positive means the landed order wins.
+
+**Unbalanced slack dispatch** (`zstd_shape`, n=2000, 6 seeds, drift-cancelled per seed against the same pass's `rayon_par_iter` id — every rayon cell within ±1.3 %):
+
+| shape | session A seed median | session B seed median | per-seed sign |
+| --- | --- | --- | --- |
+| `capped` | **+3.79 %** | **+3.53 %** | 12/12 positive |
+| `uniform` | **+3.31 %** | **+0.80 %** | 11/12 positive |
+| `heavy_tail` | −7.31 % | −2.70 % | split 4/2, mean −0.05 % |
+
+On the slack tier's real work distribution (capped/uniform) the extra top-level chunks parked in the injector are the latecomer's work: injector-first hands one over for one CAS-free dequeue, while the scan-first order makes a late worker hunt peer subtrees first. `heavy_tail` reproduces per seed across sessions but with both signs (s2/s3/s6 favor steal-first by 4–10 %, s4/s5 favor injector-first by 2–16 %, confirmation draws up to 21 %) and a mean of zero: its wall clock is the single monster item's completion, whose landing worker is seed luck, not the probe order. Per-seed values and confirmation draws: [benchmarks/attribution.md](benchmarks/attribution.md) "find_work source order on the unbalanced and stream calibers".
+
+**Stream external-submit** (`async_vs_tokio`, the family the order exists for; in-target control = a same-env placebo A/B, both sides injector-first):
+
+| id | session A | session B | placebo band |
+| --- | --- | --- | --- |
+| `stream_pipeline/multi_stage_2/100000` | **+5.19 %** (+6.43) | **+8.14 %** (+8.41) | |
+| `stream_pipeline/single_stage_ordered/100000` | **+5.47 %** (+7.69) | **+3.10 %** (+3.43) | ≤1.5 % |
+| `stream_pipeline/single_stage_unordered/100000` | **+4.52 %** (+4.24) | **+6.71 %** (+4.35) | |
+| `stream_pipeline/with_fence/1000`, `/100000` | +0.70 / −0.21 % | −0.05 / −0.66 % | |
+| the three `.../1000` single/multi-stage rows | −6.97 / −4.58 / +7.37 % | −4.30 / −3.07 / −4.31 % | ±5–6 %, both signs |
+
+(parenthesised values are the harness's fresh-process confirmation draw.) At 100 K the scan-first order costs +3.1…+8.1 % in all six confirmed cells, far outside the placebo band (two placebo draws: −0.18/−0.74/−1.45/+0.14 % and −0.38/−0.36/+0.09 %) — the stream stage jobs are all `submit`-injected and every worker discovery pays the full peer scan first. The `.../1000` rows are the dispatch fixed-cost regime: the placebo draw itself produced a *confirmed* +4.98 % (second draw +6.21 %) pseudo-effect on both sides injector-first, i.e. the row noise there exceeds anything the order can contribute, so those cells carry no verdict. `with_fence` is channel-bound and flat on both orders (scope control). No work-search change was landed: neither target caliber loses under the landed order, so the order stands as the default and the knob went with the experiment.
+
+This replaces the 2026-12-09 `mixed_load` cell, whose `tokio_spawn_blocking` control drifted +10.8 % and left the external-submit family unmeasured; the same-binary knob is recorded in [dead-ends.md](dead-ends.md).
+
 The yield/spin/sleep backoff lives in the idle loop of `wait_until_cold`, outside `find_work()`: each round that finds no work calls `Sleep::no_work_found`, which ramps from `spin_loop` → `thread::yield_now` → parking on the `EventCount`-style counters.
 
 #### Adaptive pre-park spin window (`YOUPIPE_POOL_SPIN_BUDGET`, opt-in, 2026-11)

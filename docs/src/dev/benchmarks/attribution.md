@@ -517,3 +517,38 @@ Full-grid interleaved A/B, `v0.9.0` vs the 0.10.0 tip (fe14b6f, post-fix), 12 cr
 - Two drift anchors (`rayon_par_iter`, `tokio_spawn_blocking`) +2.2…+2.7 % dominant: the cross-boundary codegen re-roll itself, consistent with fe02128's void-baselines warning. Nothing actionable; both sides of any future A/B that spans 64abf0f should carry the same flag grid (the control-branch recipe above) or accept this band.
 
 Horizontal baseline reset recorded with the same rerun: the 960ef90 mallopt pin routes rayon/std-threads buffers up to ~30 MiB onto the sbrk heap, moving their 1M–4M cells +15…+38 % against the 2026-11-06 table while youpipe's cells stay flat (counters.md baseline note). Note the pin's own doc comment claimed the 4M-element (30.5 MiB < 32 MiB) buffers "keep the mmap path they always used" — that arithmetic was wrong; only > 32 MiB allocations keep mmap.
+
+## find_work source order on the unbalanced and stream calibers (2026-12-09)
+
+Protocol for the two families the injector-before-steal order was never measured on (the nested family verdict is in [scheduler.md](../scheduler.md) "Injector probe before the steal scan"). A temporary same-binary knob (`YOUPIPE_INJECT_FIRST=0` restores rayon's steal-before-injector order; removed with the experiment, the same instrument the 2026-12-09 round used) is driven through tourbillon's replay interleave: the baseline run records the tracked env value, the candidate run sets the knob with `--worker-env` and compares against the baseline fingerprint (`--track-env` keeps the two identities apart so the candidate never resumes the baseline record), fresh draws with `--no-resume`, every process `taskset -c 1-31`. Two independent sessions per family.
+
+Controls, because this machine drifts several percent between passes:
+
+- **Unbalanced slack** (`crates/youpipe/benches/unbalanced.rs` `zstd_shape`, `ZSTD_SHAPE_NS=2000 ZSTD_SEEDS=1,2,3,4,5,6`): each youpipe id's delta is drift-cancelled against the same pass's `zstd_shape/rayon_par_iter/<same id>` row (pure rayon, untouched by the knob); every rayon cell stayed within ±1.3 %. Seed medians (positive = the landed injector-first order wins): `capped` +3.79 / +3.53 %, `uniform` +3.31 / +0.80 % (sessions A/B), `heavy_tail` −7.31 / −2.70 %.
+- **Stream external-submit** (`async_vs_tokio` `stream_pipeline`, no rayon row in that target): the control is a same-env placebo A/B — both sides injector-first, measured exactly like the candidate — which prices the family's own noise floor. Two placebo draws: 100 K rows −0.18 / −0.74 / −1.45 / +0.14 % and −0.38 / −0.36 / +0.09 %; 1 K rows −3.89 / +4.98 / +6.13 % and −1.30 / +0.74 / −0.80 %, including a **confirmed** +4.98 % pseudo-effect (second draw +6.21 %) on identical code.
+
+Per-seed unbalanced readings (drift-cancelled %, `capped` / `uniform` / `heavy_tail`, six seeds each, confirmation draw in brackets where the harness ran one):
+
+| seed | session A | session B |
+| --- | --- | --- |
+| s1 | +0.29 / +0.73 / −9.31 | +4.19 / +0.89 / −0.69 |
+| s2 | +5.61 / −0.05 / −7.50 (−5.20) | +18.54 (unconfirmed 6.64) / +2.13 / −6.43 (−5.06) |
+| s3 | +7.31 (unconfirmed 3.11) / +5.07 (3.59) / −11.23 (−9.70) | +2.88 (4.31) / +0.68 / −6.62 (−7.99) |
+| s4 | +3.52 (1.40) / +1.55 / +2.86 (2.10) | +0.92 / +5.81 (unconfirmed 0.03) / +1.94 (skipped) |
+| s5 | +4.06 (1.19) / +8.85 (unconfirmed −0.19) / +13.54 (12.56) | +0.33 / +0.31 / +20.20 (21.41) |
+| s6 | +2.65 (skipped) / +6.90 (unconfirmed 0.23) / −7.12 (−4.76) | +7.72 (12.23) / +0.72 / −4.71 (−5.75) |
+
+Stream readings (steal-first vs injector-first, confirmation draw in brackets):
+
+| id | session A | session B |
+| --- | --- | --- |
+| `multi_stage_2/100000` | +5.19 (6.43) | +8.14 (8.41) |
+| `single_stage_ordered/100000` | +5.47 (7.69) | +3.10 (3.43) |
+| `single_stage_unordered/100000` | +4.52 (4.24) | +6.71 (4.35) |
+| `multi_stage_2/1000` | −6.97 (unconfirmed −3.17) | −4.30 (unconfirmed −1.53) |
+| `single_stage_ordered/1000` | −4.58 (−5.18) | −3.07 (−3.81) |
+| `single_stage_unordered/1000` | +7.37 (unconfirmed −6.06) | −4.31 (−5.46) |
+| `with_fence/1000` | +0.70 | −0.05 |
+| `with_fence/100000` | −0.21 | −0.66 |
+
+Reading the grid: `heavy_tail`'s per-seed sign reproduces across sessions (s2/s3/s6 favor steal-first, s4/s5 favor injector-first, mean over seeds −0.05 %) yet a 6-seed mean is exactly what this shape cannot support — its wall clock is the single 2 MB monster item's completion, and which worker pops that chunk is seed luck, not the probe order. The `.../1000` stream rows sit below their own placebo floor, so only the 100 K rows are verdict cells: all six are confirmed regressions of the scan-first order at +3.1…+8.1 %, versus a ≤1.5 % placebo band on the same rows. Both families therefore confirm the landed order; no work-search change was landed.

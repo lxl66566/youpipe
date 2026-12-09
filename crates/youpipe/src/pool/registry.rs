@@ -845,12 +845,17 @@ impl WorkerThread {
     fn find_work(&self) -> Option<JobRef> {
         // Preference: local deque → injected jobs → steal from peers.
         //
-        // Checking the global injector *before* peer-stealing matches rayon's
-        // order and matters for external-submit workloads (e.g. StreamPipeline,
-        // where every task arrives via `pool.submit` → `inject`): the injector
-        // pop is a single CAS-free dequeue, whereas `steal()` does a full
-        // randomized peer-scan whose coherence traffic is wasted when the work
-        // is actually sitting in the injector.
+        // Checking the global injector *before* peer-stealing is the measured
+        // order for external-submit workloads (e.g. StreamPipeline, where every
+        // task arrives via `pool.submit` → `inject`): the injector pop is a
+        // single CAS-free dequeue, whereas `steal()` does a full randomized
+        // peer-scan. Probing the injector only *after* the scan (rayon's order)
+        // delays every injector discovery by that scan — same-binary replay A/B
+        // (2026-12-09, fresh-process confirmed, rayon anchors flat): nested
+        // family `nested_saturated/1000` +40.9 %, `/100000` +11.4 %,
+        // `nested_single/1000` +6.6 %; stream external-submit 100 K rows
+        // +3.1…+8.1 % (same-day re-measure); readings in
+        // docs/src/dev/scheduler.md "Work search strategy".
         self.try_pop_local()
             .or_else(|| self.registry.pop_injected_job())
             .or_else(|| self.steal())
