@@ -620,7 +620,10 @@ custom scenario harness (not criterion; 69 scenario×lib×n cells in the
 current results.json × 5 rounds × ~0.7 s measure ≈ 8–15 min a pass);
 youpipe-bench adds 4 one-shot bins (convoy-probe, file-encrypt,
 horizontal-counters, hotpath-profile) plus perf_events;
-youpipe-gungraun's Ir benches are valgrind-count driven.
+youpipe-gungraun's Ir benches are valgrind-count driven. `perrun_setup` is a
+non-criterion driver (200 rounds per shape at 1K/4K, medians printed by its
+`main`), built only with `--features perrun-probe`; it contributes no
+criterion id to a default pass.
 
 ### After r9 trims (2026-10-25)
 

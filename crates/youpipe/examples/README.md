@@ -4,8 +4,12 @@ Each example is a self-contained, runnable program demonstrating one feature of
 youpipe: a single file under `examples/`, run with:
 
 ```bash
-cargo run --release --example <name>
+cargo run --release --example <name> --features tokio-runtime
 ```
+
+`--features tokio-runtime` is required by `async_io`, `mixed_cpu_io` and
+`graph_diamond` and is harmless for the rest. `zstd_shape` and
+`keep_warm_idle_burn` are tools, not tours: see their module headers.
 
 > Always use `--release` — debug builds don't exercise the work-stealing
 > scheduler or the tokio runtime realistically, and most examples compare
@@ -41,6 +45,9 @@ form for explicitness; user code typically uses the prelude form.
 
 ## By use case (read in this order if you're new)
 
+The table below is the didactic subset: those 12 examples tour the API. The
+other two examples are investigation tools and are listed separately after it.
+
 | If you want to… | Read this | What it shows |
 |---|---|---|
 | See the simplest possible youpipe program | [`basic_pipe`](basic_pipe.rs) | `pipe(items).map().collect()` — the data-first fused API |
@@ -55,6 +62,13 @@ form for explicitness; user code typically uses the prelude form.
 | Build a multi-stage streaming CPU chain | [`stream_chain`](stream_chain.rs) | `stream().stage().stage()` vs tokio `spawn_blocking` |
 | Cancel a pipeline mid-flight | [`cancellation`](cancellation.rs) | `with_cancel(token)` aborts feeder + workers + bridges |
 | Build a DAG with fan-out / fan-in | [`graph_diamond`](graph_diamond.rs) | `graph()` diamond: broadcast to a sync and an async branch, join, sink |
+
+Investigation tools (no API tour, read the module header for the protocol):
+
+| If you want to… | Read this | What it shows |
+|---|---|---|
+| Sweep the expensive-item unbalanced regime | [`zstd_shape`](zstd_shape.rs) | Lognormal file-size workload (`main` / `shape` / `threads` / `sweep` / `instr` subcommands) with per-thread first/last-item timestamps for scheduler ramp/straggler diagnosis |
+| Bound the idle cost of a keep-warm declaration | [`keep_warm_idle_burn`](keep_warm_idle_burn.rs) | Whole-process CPU time over a 10 s idle window, leaked guard vs no declaration (Linux only) |
 
 ## Detailed notes
 
@@ -155,12 +169,31 @@ an async IO branch (fan-out), a join node round-robins both inbound edges
 (fan-in), and an async persist node feeds the sink. Verifies broadcast
 conservation — the sink observes every item on both branches.
 
+### `zstd_shape`
+
+Interactive companion to the criterion `zstd_shape` group in
+`benches/unbalanced.rs`: a lognormal file-size workload (µs–ms per item) with
+subcommands for quick parameter sweeps (`sweep`), single shapes (`shape`),
+worker-count sweeps (`threads`), and bench-side per-thread participation
+instrumentation (`instr`: first/last item timestamp per thread, late-arrival
+detection). `ZSTD_SEED` overrides the workload seed.
+
+### `keep_warm_idle_burn`
+
+Idle-CPU probe for the caller-declared keep-warm hint. Runs fused batches to
+grow the adaptive pre-park window under load, then measures whole-process CPU
+time (`getrusage` utime+stime) over a 10 s idle window with the declaration
+leaked (`--leak`, worst case) or absent. Prints one `leaked=… idle=… cpu=…`
+line; Linux only, other platforms no-op.
+
 ## Related benchmarks
 
 The examples are didactic — they print timing comparisons but use small inputs
 and run once. For rigorous, repeatable measurements see:
 
 - `../benches/` — tourbillon micro-benchmarks integrated into the workspace.
+
+  All 14 targets in `[[bench]]`:
 
   | Bench | What it measures |
   |---|---|
@@ -170,6 +203,14 @@ and run once. For rigorous, repeatable measurements see:
   | `async_vs_tokio` | Stream vs `tokio::spawn_blocking` |
   | `unbalanced` | Skewed workloads, Balanced vs Unbalanced |
   | `channel_bench` | Channel throughput vs crossbeam / std mpsc |
+  | `sync_fuse` | Adjacent sync-stage fusion: split stages vs one composed closure |
+  | `sharded_term` | Terminal fan-in: per-worker rings vs shared MPSC (A/B in one binary) |
+  | `sharded_term_async` | Async-terminal twin of `sharded_term`, selected by `YOUPIPE_SHARDED_TERM_ASYNC` |
+  | `expand` | Owned-`Vec` `expand` vs push-style `expand_emit`, rayon anchors |
+  | `pool_reuse` | Transient per-run compute pools vs a pre-created `ComputePool` |
+  | `horizontal` | Cross-library comparison (rayon / tokio / futures / std threads), JSON out |
+  | `graph_shapes` | Graph-engine DAG shapes vs the streaming engine, plus graph-only anchors |
+  | `perrun_setup` | Per-run streaming setup-phase medians (needs `--features perrun-probe`) |
 
   Run any of them with `cargo bench --bench <name>`.
 

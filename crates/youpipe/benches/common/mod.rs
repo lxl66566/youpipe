@@ -24,6 +24,9 @@ pub fn id(name: &str, size: impl std::fmt::Display) -> String {
 }
 
 /// Per-iteration work volume carried by both registration forms.
+// `perrun_setup` shares this module for the allocator pin but registers no
+// tourbillon row, so the throughput helpers are unused in that one target.
+#[allow(dead_code)]
 pub trait ThroughputSpec {
     fn throughput(self, throughput: Throughput) -> Self;
 }
@@ -41,6 +44,7 @@ impl ThroughputSpec for AbPairSpec {
 }
 
 /// Declare the per-iteration work volume of a row.
+#[allow(dead_code)]
 pub fn elements<T: ThroughputSpec>(spec: T, n: u64) -> T {
     spec.throughput(Throughput::Elements(n))
 }

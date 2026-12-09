@@ -97,6 +97,14 @@ required-features = ["tokio-runtime"]
 harness = false
 name    = "graph_shapes"
 
+# Per-run setup-phase caliber for the streaming engine: medians of the phases
+# instead of a wall-clock row. The capture points compile only under the
+# `perrun-probe` feature. See the bench file's module docs.
+[[bench]]
+harness           = false
+name              = "perrun_setup"
+required-features = ["perrun-probe"]
+
 [dependencies]
 concurrent-queue = { workspace = true }
 # Vendored fork (crates/youpipe-crossfire) of crossfire 3.1.20 with a
@@ -195,6 +203,11 @@ crossfire-trace = ["crossfire/trace_log", "dep:log"]
 hotpath         = ["dep:hotpath", "hotpath/hotpath"]
 hotpath-alloc   = ["hotpath", "hotpath/hotpath-alloc"]
 hotpath-cpu     = ["hotpath", "hotpath/hotpath-cpu"]
+# ── Streaming per-run setup caliber (`benches/perrun_setup.rs`) ──
+# Compiles the `perrun_probe` capture points in `exec_stream` / `route_feeder`
+# / `spawn_stage_jobs`. Off by default: without it the capture points are
+# stripped and the calibrated path is unchanged.
+perrun-probe    = []
 # ── Async runtime backend for streaming `.stage_async(..)` stages ──
 # The fused CPU path (`pipe` / `scope`) is fully sync and needs no backend.
 #

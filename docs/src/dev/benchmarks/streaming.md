@@ -333,6 +333,46 @@ constructor pays while the cache adds ~35 mutex+scan round trips per
 run. Full table and mechanism in [graph.md](graph.md) "Per-run ring
 recycling: falsified"; the knob stays default-off.
 
+### Per-run fixed cost, 1K re-attribution (2026-12-09)
+
+The 2026-11-05 table above covered `with_fence` only, and its `single_stage_*` column is the fused pass-through (the streaming topology never runs there). This pass re-attributed the *sharded-terminal* streaming shapes the 1K tier actually executes, with throwaway env-gated `Instant` probes at the boundaries that are now the committed capture points (see "Committed caliber" below), driven by a throwaway example (220–330 runs, medians, `taskset -c 1-31`, release, glibc allocator pin). Sender fan-out and worker-closure builds are inside the spawn-walk remainder, not separate rows.
+
+| phase (per run, medians) | `single_unordered_cheap` 1K (30 workers) | `with_fence` 1K (14 workers/stage, inline feeder) |
+| --- | --- | --- |
+| pool admission (`resolve_admission`: global-pool clone, lease CAS) | 0.10 µs | 0.15 µs |
+| feeder ring construction | 0.4–1.1 µs (256 slots) | 3.2 µs (1000 slots) |
+| feed setup (inline push or feeder-job submit) | 0.1–0.3 µs (job) | 2.1–2.5 µs (inline, per item) |
+| spawn walk | 9.6–17.3 µs | 33.4–34.1 µs |
+| — ring construction (sharded terminal 30 × 8 / 14 × 71; mid rings 256/1000 slots) | 5.2–7.7 µs | 15.2 + 5.6 µs |
+| — pool job submission (30–31 jobs / 2×14 + forwarder) | 3.5–8.8 µs | 10.9–11.7 µs |
+| — remainder (closures, sender fan-out, in-flight hints) | 0.3 µs | 4.4 µs |
+| teardown (`ctx` drop: pool clone + unspent lease) | 0.12 µs | 0.24 µs |
+| drain = execution (per item, not fixed) | 127–174 µs | 104–106 µs |
+| wall clock | 137–185 µs | 145–148 µs |
+
+Cross-process drift on these rows is ±30 % (the same shape read 137–211 µs across sessions), so only same-session comparisons below are load-bearing.
+
+#### Committed caliber
+
+`cargo bench -p youpipe --bench perrun_setup --features perrun-probe` re-reads the table from the committed capture points (`youpipe::perrun_probe`, `#[cfg]`-gated on the `perrun-probe` feature). A calibrated build compiles the capture points out and pays nothing; with the feature on, one run reads `Instant` at each phase boundary (a dozen per single-stage run, ~0.1 % of a 1K run: `sharded_term/single_unordered_cheap/1000` reads 202.8 µs probe-on vs 202.2 µs probe-off). The driver prints one column per shape at 1K and 4K (medians of 200 runs) plus a `wall` measured outside the probe:
+
+- `setup` is the fixed per-run cost and `drain` the items' execution; `wall - (setup + drain)` is the caller-side `StreamPipe` build and `.run()` dispatch (outside `exec_stream`) plus the residual the phases do not cover — 5.8 µs on the 2026-12-09 session, the same order as the ~10 µs the size-sweep intercept above leaves unexplained.
+- `rings` / `jobs` are sub-phases of `spawn_walk` (indented, do not add them to the total); the feeder job's submission is inside `feeder_setup`, unlike the 2026-12-09 split above.
+- Readings are same-session only (the ±30 % drift applies); the 1K columns are the rows above, the 4K columns show which phases scale with `n` (`with_fence` at 4K outgrows its 1000-slot feeder ring, so its feeder becomes a job). Two smaller calibers: a size sweep of the single-stage cheap shape fits 140 ns/item with a **28.6 µs intercept** (n=2K/4K anchors), i.e. setup (11–18 µs) plus a ~10 µs residual the phases do not cover; and a counting allocator reports **259 fresh allocations per run** at 1K for the single-stage shape (rings ≈ 60, one `HeapJob` box per pool job, the rest per-worker staging/sender vectors), unchanged at 100K — per-run heap traffic is O(workers), not O(n).
+
+Verdicts on the fixed-cost candidates:
+
+- **Ring recycling** stays falsified ([graph.md](graph.md) "Per-run ring recycling"): a bare constructor is 70–180 ns (14 rings of 71 slots: 1.5 µs), while the in-situ per-ring reading is 0.2–1.1 µs. The in-situ excess is first-touch/allocator and cross-core contention with the stages already running at that point of the recursive spawn walk, none of which a parked-allocation reset removes.
+- **Per-run `Vec`/`Arc`/`Box` churn** is not a class: after rings and submission the whole spawn walk leaves 0.3–4.4 µs, the sender fan-out is 30 Arc clones, and `submit_batch` of 30 zero-sized jobs measures 12 ns/job in isolation. One heap box per parking job is inherent to the pool's `FnOnce` job storage.
+- **Pool resolution** costs 0.10–0.17 µs (the global pool is a `OnceLock`); there is nothing duplicated to remove.
+- **Eager vs lazy terminal allocation** has no lever left: the ordered window already materializes on the first out-of-order arrival, and at 1K every granted worker claims from its shard, so a lazy shard would only move the allocation into the run.
+- **Collector thread spawn** does not exist — the collector drains on the caller thread (only the feeder/fence/async bridges own threads, all of them pooled or documented).
+- **Pool job submission** is the one member with real mass (3.5–11.7 µs = 100–400 ns/job in situ: one box, one lease-guard `Arc` clone, the injector `push_n` publish, one wake scan per stage batch). The publish half is the open `injector-batch-publish` fork item; the rest is protocol.
+
+Conclusion: at 1K the per-run setup is **11–18 µs on a single-stage chain and ~39 µs on a fence chain — 8–27 % of the wall clock**, split almost entirely between ring construction and pool job submission, both linear in the granted worker count. The remaining 1K gap to the fused pass-through is not setup: ~140 ns/item of streaming data-plane cost (the documented per-channel/shard contention) plus the worker wake ramp (`KeepWarm` is the caller-side mitigation; no in-pool signal exists, see [dead-ends.md](../dead-ends.md)).
+
+The worker-count roll that came out of this attribution is recorded as its own item (todograph `stream-worker-division-1k`): at a *fixed* topology and 1K items the default division is monotone-slower with more workers (`single_unordered_cheap` 1K: 1 worker 26–30 µs, 2 workers 22–27 µs, 4 workers 33–35 µs, 8 workers 57–65 µs, 16 workers 108 µs, 30 workers 194–211 µs; the fence chain at 1K: 29/33/44/66 µs at 1/2/4/8 workers per stage), a ~7 ns/worker/item contention term that no realistic per-item work amortizes at small n. Changing the default worker division is a policy decision (it also sets the topology), so it is not taken here.
+
 ## Sharded-terminal shard depth (`YOUPIPE_SHARD_DEPTH`, todo #48, 2026-11-08)
 
 r5 attribution read the collector's batch claims clustering at the shard

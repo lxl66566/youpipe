@@ -27,6 +27,8 @@ use crate::handoff::{
     mux::{self, MuxPlan, RxIntake, TxOutlet},
     sharded_mpsc_async_channel, sync_async_channel,
 };
+#[cfg(feature = "perrun-probe")]
+use crate::perrun_probe::{Phase, begin, finish, mark, since};
 #[cfg(feature = "tokio-runtime")]
 use crate::state::{
     drain_ordered_async, drain_ordered_async_sharded, drain_unordered_async_sharded,
@@ -2243,6 +2245,8 @@ impl<R: AsyncRuntime> StreamCtx<'_, R> {
                 });
             }
         } else {
+            #[cfg(feature = "perrun-probe")]
+            let submit_start = Instant::now();
             match &self.lease {
                 Some(lease) => {
                     let wrapped = jobs.into_iter().map(|job| lease.wrap_job(job));
@@ -2250,6 +2254,8 @@ impl<R: AsyncRuntime> StreamCtx<'_, R> {
                 },
                 None => self.compute_pool().submit_batch(jobs),
             }
+            #[cfg(feature = "perrun-probe")]
+            since(Phase::JobSubmission, submit_start);
         }
     }
 
@@ -2703,7 +2709,11 @@ where
     M: Send + Unpin + 'static,
 {
     let buffer = ctx.stage_buffer::<(u64, M)>(opts.buffer, parallelism);
+    #[cfg(feature = "perrun-probe")]
+    let ring_start = Instant::now();
     let (txs, out_rx) = Ch::make(ctx, buffer, parallelism);
+    #[cfg(feature = "perrun-probe")]
+    since(Phase::RingConstruction, ring_start);
     spawn_stage_fanout(ctx, mid_rx, txs, f, Ch::FEEDS_ASYNC);
     Ch::wrap(out_rx)
 }
@@ -2844,7 +2854,11 @@ where
     N: Send + Unpin + 'static,
 {
     let buffer = ctx.stage_buffer::<(u64, N)>(opts.buffer, parallelism);
+    #[cfg(feature = "perrun-probe")]
+    let ring_start = Instant::now();
     let (txs, out_rx) = Ch::make(ctx, buffer, parallelism);
+    #[cfg(feature = "perrun-probe")]
+    since(Phase::RingConstruction, ring_start);
     spawn_expand_stage_fanout(ctx, mid_rx, txs, f, Ch::FEEDS_ASYNC);
     Ch::wrap(out_rx)
 }
@@ -2908,7 +2922,11 @@ where
     N: Send + Unpin + 'static,
 {
     let buffer = ctx.stage_buffer::<(u64, Vec<N>)>(opts.buffer, parallelism);
+    #[cfg(feature = "perrun-probe")]
+    let ring_start = Instant::now();
     let (txs, out_rx) = Ch::make(ctx, buffer, parallelism);
+    #[cfg(feature = "perrun-probe")]
+    since(Phase::RingConstruction, ring_start);
     spawn_stage_fanout(
         ctx,
         mid_rx,
@@ -2962,7 +2980,11 @@ where
     B: Send + Unpin + 'static,
 {
     let buffer = ctx.stage_buffer::<(u64, Vec<B>)>(opts.buffer, parallelism);
+    #[cfg(feature = "perrun-probe")]
+    let ring_start = Instant::now();
     let (txs, out_rx) = Ch::make(ctx, buffer, parallelism);
+    #[cfg(feature = "perrun-probe")]
+    since(Phase::RingConstruction, ring_start);
     spawn_stage_fanout(
         ctx,
         mid_rx,
@@ -3014,7 +3036,11 @@ where
     N: Send + Unpin + 'static,
 {
     let buffer = ctx.stage_buffer::<(u64, Vec<N>)>(opts.buffer, parallelism);
+    #[cfg(feature = "perrun-probe")]
+    let ring_start = Instant::now();
     let (txs, out_rx) = Ch::make(ctx, buffer, parallelism);
+    #[cfg(feature = "perrun-probe")]
+    since(Phase::RingConstruction, ring_start);
     spawn_stage_fanout(
         ctx,
         mid_rx,
@@ -3155,7 +3181,11 @@ where
     O: Send + Unpin + 'static,
 {
     let buffer = ctx.stage_buffer::<(u64, O)>(buffer_pin, ctx.per_stage_parallelism);
+    #[cfg(feature = "perrun-probe")]
+    let ring_start = Instant::now();
     let (mut txs, fenced_rx) = Ch::make(ctx, buffer, 1);
+    #[cfg(feature = "perrun-probe")]
+    since(Phase::RingConstruction, ring_start);
     let fenced_tx = txs
         .pop()
         .expect("`make(_, _, 1)` yields exactly one sender");
@@ -3920,7 +3950,11 @@ where
     ctx.note_in_flight(concurrency); // one in-flight item per slot
     let pool = ctx.acquire_async().expect("failed to build async runtime");
     let plan = MuxPlan::new(concurrency, pool.parallelism());
+    #[cfg(feature = "perrun-probe")]
+    let ring_start = Instant::now();
     let (senders, out_rx) = Ch::make(ctx, buffer, plan.drivers());
+    #[cfg(feature = "perrun-probe")]
+    since(Phase::RingConstruction, ring_start);
     spawn_async_drivers(f, a_in_rx, ctx, &pool, senders, plan);
     Ch::wrap(out_rx)
 }
@@ -5974,6 +6008,10 @@ where
     if n == 0 {
         return Ok(terminal.drain_empty());
     }
+    // Setup-phase capture (`perrun-probe`): the run starts before admission
+    // and is published by `finish` below, once the context is gone.
+    #[cfg(feature = "perrun-probe")]
+    begin();
     let StreamPipe {
         items,
         stages,
@@ -5998,6 +6036,8 @@ where
         worker_slots_left,
         stages_left,
     } = resolve_admission(&stages.stage_budget(), &config, compute_pool.as_ref(), n);
+    #[cfg(feature = "perrun-probe")]
+    mark(Phase::Admission);
     let has_async_stage = stages.has_async_stage();
     let has_chunked_fence = stages.has_chunked_fence();
     let ctx: StreamCtx<'_, R> = StreamCtx {
@@ -6035,7 +6075,18 @@ where
     }
 
     let (final_rx, feeder) = route_feeder(stages, items, &ctx);
-    drain_terminal(terminal, final_rx, feeder, ordered, reorder_window, &ctx)
+    #[cfg(feature = "perrun-probe")]
+    mark(Phase::SpawnWalk);
+    let out = drain_terminal(terminal, final_rx, feeder, ordered, reorder_window, &ctx);
+    #[cfg(feature = "perrun-probe")]
+    mark(Phase::Drain);
+    drop(ctx);
+    #[cfg(feature = "perrun-probe")]
+    {
+        mark(Phase::Teardown);
+        finish();
+    }
+    out
 }
 
 // ── Per-mode run families (todo #5) ──
@@ -6810,7 +6861,11 @@ where
 
     #[cfg(feature = "tokio-runtime")]
     let (final_rx, feeder) = if async_feeder {
+        #[cfg(feature = "perrun-probe")]
+        let ring_start = Instant::now();
         let (feeder_tx, feeder_rx) = sync_async_channel::<(u64, I)>(buffer);
+        #[cfg(feature = "perrun-probe")]
+        since(Phase::FeederRing, ring_start);
         let feeder = feed_items(
             ctx.compute_pool(),
             items,
@@ -6820,6 +6875,8 @@ where
             ctx.dedicated_threads,
             ctx.lease.as_ref(),
         );
+        #[cfg(feature = "perrun-probe")]
+        mark(Phase::FeederSetup);
         // `spawn_async_feeder_single` keeps the terminal MPSC property
         // (same rationale as the sync branch's `spawn_single`): without
         // it, async-first chains fell back to an MPMC final channel and
@@ -6829,7 +6886,11 @@ where
             feeder,
         )
     } else {
+        #[cfg(feature = "perrun-probe")]
+        let ring_start = Instant::now();
         let (feeder_tx, feeder_rx) = channel::<(u64, I)>(buffer);
+        #[cfg(feature = "perrun-probe")]
+        since(Phase::FeederRing, ring_start);
         let feeder = feed_items(
             ctx.compute_pool(),
             items,
@@ -6839,6 +6900,8 @@ where
             ctx.dedicated_threads,
             ctx.lease.as_ref(),
         );
+        #[cfg(feature = "perrun-probe")]
+        mark(Phase::FeederSetup);
         // Use `spawn_single` so the terminal stage's output channel is MPSC
         // (store-based dequeue, lock-free waker registry) — the collector is
         // always the sole consumer of the final channel.
@@ -6846,7 +6909,11 @@ where
     };
     #[cfg(not(feature = "tokio-runtime"))]
     let (final_rx, feeder) = {
+        #[cfg(feature = "perrun-probe")]
+        let ring_start = Instant::now();
         let (feeder_tx, feeder_rx) = channel::<(u64, I)>(buffer);
+        #[cfg(feature = "perrun-probe")]
+        since(Phase::FeederRing, ring_start);
         let feeder = feed_items(
             ctx.compute_pool(),
             items,
@@ -6856,6 +6923,8 @@ where
             ctx.dedicated_threads,
             ctx.lease.as_ref(),
         );
+        #[cfg(feature = "perrun-probe")]
+        mark(Phase::FeederSetup);
         (stages.spawn_single::<R>(feeder_rx, ctx), feeder)
     };
 
