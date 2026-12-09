@@ -505,11 +505,13 @@ extrapolation artifact).
 | lib                   | 152 / 2               | ~9 min (extrapolated)         |
 | doc                   | 33 / 1                | 2 min (measured)              |
 | handoff_channel       | 8 / 0                 | 3 s (measured)                |
-| scope_integration     | 26 / 3                | ~21 s (extrapolated)          |
+| scope_integration     | 28 / 3                | ~26 s (extrapolated; 2 by-ref wtc tests added 2026-12-09) |
 | submit_batch_alloc    | 1 / 0                 | 5 s                           |
 | filter_collect_panic  | 1 / 0                 | 5 s                           |
+| range_filter_wtc_panic| 1 / 0                 | 3 s (measured 2026-12-09)     |
 | pipe_range_alloc      | 1 / 0                 | 12 s                          |
 | on_pool_nested        | 6 / 0                 | 26 s                          |
+| cross_registry        | 1 / 0                 | 6 s (measured 2026-12-09)     |
 | pool_cache            | 6 / 3                 | 21 s                          |
 | stream_reduce         | 4 / 0                 | 10 s (miri /20 divisor added; was 116 s unscaled) |
 | expand_alloc          | 1 / 0                 | 20 s (miri /8 divisor added; was 187 s unscaled) |
@@ -519,6 +521,7 @@ extrapolation artifact).
 | batch_recv            | 5 / 0                 | 30 s                          |
 | graph_stream_diff     | 4 / 0                 | 59 s (added 2026-10-26, r16; both engines per fixture) |
 | graph_dag             | 20 / 4                | 85 s                          |
+| ring_recycle          | 1 / 0                 | 43 s (measured 2026-12-09)    |
 | sharded_terminal_async| 1 / 0                 | 281 s (12 full async topologies; scenario count is the floor) |
 | sharded_terminal_async_one_worker | 1 / 0 | 12 s (measured 2026-11-06; selector-gate regression, miri-scaled n=200) |
 | compute_pool          | 5 / 0                 | 72 s (hybrid-driver test dominates) |
@@ -529,6 +532,11 @@ Sum of the 13 added integration binaries ≈ **13 min**; projected default
 pass ≈ **57 min** with pipeline_integration's ±50 % dominating the error
 bar. Bringing the pass back under ~48 min is todo #19's divisor work on
 exactly that block (its heavy tier is 2/3 of the pass) plus compute_pool.
+2026-12-09: the default list gained `cross_registry` (6 s),
+`range_filter_wtc_panic` (3 s) and `ring_recycle` (43 s) — the serial
+`TARGETS` list had drifted, `ring_recycle` being nextest-only — and
+`scope_integration` grew by the two borrowed write-then-compact tests
+(+~5 s).
 
 Deliberately NOT in the default list (reasons inlined in miri.sh too):
 
@@ -548,6 +556,10 @@ Deliberately NOT in the default list (reasons inlined in miri.sh too):
   ~300 item-passes), so 5 × 131 K passes projects to hours (killed at
   125 s). Its delegating-only GlobalAlloc shim class is miri-covered via
   expand_alloc / pipe_range_alloc / submit_batch_alloc.
+- `data_plane_config` (13–127 s/test), `expand_terminal_default_depth`
+  (93 s) and `expand_terminal_env_off` (63 s) — whole-pipeline topologies
+  interpreted at the default shard depth; the pass budget does not carry
+  config-tier assertions.
 
 Miri amplification over native is shape-dependent (35× on the
 ordered-stress shape, ~1700× on fence_large_input, ~0.1 ms/item on the

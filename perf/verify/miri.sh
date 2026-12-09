@@ -51,8 +51,8 @@ fi
 export MIRIFLAGS=${MIRIFLAGS:--Zmiri-tree-borrows -Zmiri-ignore-leaks}
 
 # ── 2. target selection; the default list covers lib + doctests + every
-#       miri-meaningful integration binary. Three binaries are deliberately
-#       absent (unchanged from the serial era — see testing.md's census):
+#       miri-meaningful integration binary. Seven binaries are deliberately
+#       absent (see testing.md's census for the measured costs):
 #         - hybrid_assist: its only test is #[cfg_attr(miri, ignore)]
 #           (24-thread timing stress); the safety angle of assist stays
 #           covered by compute_pool's deterministic hybrid-driver test.
@@ -67,16 +67,21 @@ export MIRIFLAGS=${MIRIFLAGS:--Zmiri-tree-borrows -Zmiri-ignore-leaks}
 #           ~33 ms/item-pass under miri — hours for 5 passes. Its
 #           delegating-only GlobalAlloc shim class is miri-covered via
 #           expand_alloc / pipe_range_alloc / submit_batch_alloc.
+#         - data_plane_config / expand_terminal_default_depth /
+#           expand_terminal_env_off: 13-127 s per test interpreted (whole-
+#           pipeline topologies at the default shard depth), which the pass
+#           budget does not carry for config-tier assertions.
 #       Override with MIRI_TARGETS="lib compute_pool ...".
 #       Valid names: lib, doc, or any --test target.
 if [[ -n ${MIRI_TARGETS:-} ]]; then
     TARGETS=($MIRI_TARGETS)
 else
     TARGETS=(lib doc handoff_channel scope_integration
-             submit_batch_alloc filter_collect_panic pipe_range_alloc
-             on_pool_nested pool_cache stream_reduce expand_alloc
-             cancel_outcome async_waker_alloc sharded_terminal
-             batch_recv graph_stream_diff graph_dag sharded_terminal_async
+             submit_batch_alloc filter_collect_panic range_filter_wtc_panic
+             pipe_range_alloc on_pool_nested cross_registry pool_cache
+             stream_reduce expand_alloc cancel_outcome batch_recv
+             sharded_terminal async_waker_alloc graph_stream_diff graph_dag
+             ring_recycle sharded_terminal_async
              sharded_terminal_async_one_worker compute_pool pipeline_integration)
 fi
 
@@ -167,8 +172,8 @@ else
     if [[ -z ${MIRI_TARGETS:-} ]]; then
         run_nextest_group "light" \
             handoff_channel scope_integration submit_batch_alloc \
-            filter_collect_panic pipe_range_alloc on_pool_nested \
-            pool_cache stream_reduce expand_alloc
+            filter_collect_panic range_filter_wtc_panic pipe_range_alloc \
+            on_pool_nested cross_registry pool_cache stream_reduce expand_alloc
         run_nextest_group "medium" \
             cancel_outcome batch_recv sharded_terminal \
             graph_stream_diff graph_dag ring_recycle
