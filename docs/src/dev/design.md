@@ -87,10 +87,15 @@ free run with a per-item blocking fallback — per-item output sends measured
 The engines position as: `pipe` for
 compile-time linear fusion, `stream` for runtime linear chains, `graph` for
 runtime DAGs — linear workloads should stay on the cheaper engines; see the
-[user guide](../guide/graph.md). Node workers default to an automatic
-budget split over the pool; blocked workers on a too-narrow pool fall back
-to dedicated OS threads, which also makes nested runs (a `graph()` inside a
-pool worker) deadlock-free.
+[user guide](../guide/graph.md). Node workers default to an input-size-aware
+budget split over the pool — an unpinned sync/expand node gets
+`min(equal split, ceil(n / 512))` workers, where `n` is the sum of the
+sources' lengths when they report one up front (`GraphPlan::source_items`;
+an async or filtered source leaves `n` unknown and the equal split stands),
+and `NodeOptions::workers` pins are never capped
+([pools](../advanced/pools.md)). Blocked workers on a too-narrow pool fall
+back to dedicated OS threads, which also makes nested runs (a `graph()`
+inside a pool worker) deadlock-free.
 
 ### Non-`'static` Lifetime Support
 
@@ -140,7 +145,8 @@ crates/youpipe/src/
 │   ├── config.rs     # PipelineConfig, Workload enum
 │   ├── admission.rs  # ParkingLease + admit(): the pool parking-lease admission
 │   │                 #   shared by the stream (resolve_admission) and graph
-│   │                 #   (resolve_budget) runner cores
+│   │                 #   (resolve_budget) runner cores, plus the shared
+│   │                 #   n-aware division rule (item_worker_cap)
 │   └── typed/        # Pipe / TryPipe / StreamPipe builder core
 │       ├── mod.rs      # Re-exports
 │       ├── fused.rs    # pipe(), Pipe<S,I,O>, TryPipe<S,I,O,E>, par_index_* core,

@@ -8,7 +8,7 @@ youpipe runs sync work on a `ComputePool` (work-stealing OS threads) and async w
 | --- | --- |
 | `compute_workers` | `available_parallelism` |
 | `async_workers` | `available_parallelism` |
-| sync-stage workers (unpinned) | `min(ceil(n / 512), equal split of compute_workers)` |
+| sync-stage / graph sync-node workers (unpinned) | `min(ceil(n / 512), equal split of compute_workers)` |
 | `io_concurrency` | 128 |
 | `buffer_size` | 256 |
 | `Workload` | `Balanced` |
@@ -16,15 +16,15 @@ youpipe runs sync work on a `ComputePool` (work-stealing OS threads) and async w
 Pools are capped at `MAX_COMPUTE_WORKERS = 511` (the scheduler's sleep
 bitmask is 9 bits). Larger values are **silently clamped**, never rejected.
 
-The streaming engine's default stage division is input-size aware: an
-unpinned sync/expand stage gets at most one worker per 512 input items, i.e.
-`min(equal split of compute_workers, ceil(n / 512))`. A per-stage
-`SyncStageOptions::workers` pin is never capped; `with_compute_workers` pins
-only the budget the division draws from, so an unpinned stage still gets
-`min(share, ceil(n / 512))`.
+Both engines' default divisions are input-size aware: an unpinned sync/expand stage (stream) or sync/expand node (graph) gets at most one worker per 512 input items, i.e. `min(equal split of compute_workers, ceil(n / 512))`. A per-stage `SyncStageOptions::workers` / per-node `NodeOptions::workers` pin is never capped; `with_compute_workers` pins only the budget the division draws from, so an unpinned unit still gets `min(share, ceil(n / 512))`.
+
 See [tuning](tuning.md#worker-budget-across-stages-streaming) for why (a
 granted worker's ring contention is linear in the grant and unamortizable on
-a small input).
+a small input). The graph engine reads `n` off its sources: each
+`graph().source(..)` contributes its exact length when the iterator reports
+one up front (`Vec`, slices, ranges) and the sum is the run's input size. A
+source whose length is only known after it runs (`source_async`, a filtered
+iterator) leaves `n` unknown, and that run keeps the pool's equal split.
 
 Above 16K items the cap is inert and an unpinned stage gets its full equal
 split, which is not always the right grant either: the same split costs a

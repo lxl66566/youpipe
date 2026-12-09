@@ -1,38 +1,41 @@
 # Graph Engine Benchmarks
 
-**Default-policy changes after these tables.** Rows recorded before 2026-12-09 were measured with fresh per-run edge rings; `YOUPIPE_GRAPH_RING_CACHE` is default-on since then (~2 µs/run of reuse, "Per-run graph ring recycling: landed default-on" below). Only the assembly-only ids and the @1K rows resolve that mass (−1…−4 %), @100K is inert. The streaming arms below 16K items also predate the input-size-aware stage division recorded in [streaming.md](streaming.md) "Input-size-aware worker division". The historical numbers stay as recorded; the ids the 2026-12-09 changes land on are re-recorded under today's defaults in "Current posture" below. See [README](README.md#default-policy-changes-after-these-tables).
+**Default-policy changes after these tables.** Rows recorded before 2026-12-09 were measured with fresh per-run edge rings; `YOUPIPE_GRAPH_RING_CACHE` is default-on since then (~2 µs/run of reuse, "Per-run graph ring recycling: landed default-on" below). The ring change's mass lives in the assembly-only ids and the @1K rows (−1…−4 % on the pre-division rows, ~11 % of the 16 µs assembly row under the division, see "Current posture"), @100K is inert. A later 2026-12-09 change reached the graph rows as well: unpinned sync/expand nodes are input-size aware (`min(equal split, ceil(n / 512))` workers, "Input-size-aware node division" below), which moves every @1K sync graph row −58…−77 % and the assembly pair −62…−65 %. The streaming arms below 16K items also predate the input-size-aware stage division recorded in [streaming.md](streaming.md) "Input-size-aware worker division". The historical numbers stay as recorded; the ids the 2026-12-09 changes land on are re-recorded under today's defaults in "Current posture" below. See [README](README.md#default-policy-changes-after-these-tables).
 
 ## Current posture (2026-12-09 defaults)
 
-Quick-tier re-record on tree `f57afe5` (`perf/bench-suite/bench-full.sh --stage youpipe`: `--precision 5 --min-samples 8 --max-time 2s`, unpinned on the 32-core box, median of three interleaved draws of one session). Smoke-grade reads of today's defaults, not verdicts, and not comparable to any table below (different tree, budget and session) nor across sessions. Cells this budget does not resolve are marked instead of numbered.
+Quick-tier re-record on tree `0af05b2` (`perf/bench-suite/bench-full.sh --stage youpipe`: `--precision 5 --min-samples 8 --max-time 2s`, unpinned on the 32-core box, median of three interleaved draws of one session). Smoke-grade reads of today's defaults, not verdicts, and not comparable to any table below (different tree, budget and session) nor across sessions. Cells this budget does not resolve, or whose draws land in different modes, are marked instead of numbered.
 
-The table covers what the two graph-side default changes reach: the per-run edge-ring recycling (every @1K graph id and the assembly pair) and the async-fed edge-ring rule (every async graph id, both anchors). The graph engine does not take the stream engine's input-size-aware worker division — that cap lives in the stream builder — so the graph rows are untouched by the third 2026-12-09 default; the `chain_*` stream arms are the mirror image of it.
+The table covers what the three graph-side default changes reach: the per-run edge-ring recycling (the assembly pair and every @1K graph id), the async-fed edge-ring rule (every async graph id, both anchors) and the input-size-aware node division ("Input-size-aware node division" below), which carries every sync graph row at 1K and is cap-inert at 100K. This is the first posture recording that carries the division; the previous one (`f57afe5`) predates it and read those @1K cells at 43.4–457 µs.
 
 | id | @1K | @100K |
 | -- | --- | ----- |
-| `assembly_empty_graph/0` | 43.4 µs | — |
-| `assembly_one_graph/1` | 44.7 µs | — |
-| `chain_cpu` (graph arm) | 143.6 µs | 9.01 ms |
-| `chain_cheap` (graph arm) | 143.7 µs | 8.93 ms |
-| `chain_cpu` (stream arm, same 2-stage chain) | 34.9 µs | 8.72 ms |
-| `diamond_cpu_graph` | 140.7 µs | 10.44 ms |
-| `diamond_cheap_graph` | 136.3 µs | 10.75 ms |
-| `fanin_cheap_graph` | 457 µs | 42.92 ms |
-| `chain_async_cpu_graph` | 214 µs | 17.87 ms |
-| `chain_async_cheap_graph` | 207 µs | 18.40 ms |
-| `fanin_async_cpu_graph` | 368 µs | 51.56 ms |
-| `fanin_async_cheap_graph` | 372 µs | 52.32 ms |
-| `fanout_async_cpu_graph` | 280 µs | 24.87 ms |
-| `fanout_async_cheap_graph` | 278 µs | 25.17 ms |
-| `fanin_async8_cpu_graph` | unresolved (row floor) | 211.0 ms |
-| `fanin_async8_cheap_graph` | unresolved (row floor) | 211.1 ms |
+| `assembly_empty_graph/0` | 16.1 µs | — |
+| `assembly_one_graph/1` | 15.2 µs | — |
+| `chain_cpu` (graph arm) | 34.4 µs | 9.14 ms |
+| `chain_cheap` (graph arm) | 34.4 µs | 9.20 ms |
+| `chain_cpu` (stream arm, same 2-stage chain) | 33.4 µs | 8.95 ms |
+| `diamond_cpu_graph` | 57.7 µs | 10.33 ms |
+| `diamond_cheap_graph` | 59.1 µs | 11.30 ms |
+| `fanin_cheap_graph` | 65.2 µs | 42.26 ms |
+| `chain_async_cpu_graph` | 236 µs | 17.08 ms (one fast draw) |
+| `chain_async_cheap_graph` | 249 µs | 17.86 ms |
+| `fanin_async_cpu_graph` | 375 µs | 50.84 ms |
+| `fanin_async_cheap_graph` | 374 µs | 51.29 ms |
+| `fanout_async_cpu_graph` | 285 µs | 24.74 ms |
+| `fanout_async_cheap_graph` | 288 µs | 24.63 ms |
+| `fanin_async8_cpu_graph` | 1.71 ms | 207.2 ms |
+| `fanin_async8_cheap_graph` | 1.73 ms | 208.3 ms |
+
+Draw spread is ≤6 % on every row except the @1K diamond pair (15–18 %), `fanin_cheap_graph` @1K (21 %, one draw in that cell's documented slow mode), the two `fanin_async8` @1K cells (8 and 21 %, the deep fan-in's own ±23 % floor), and `chain_async_cpu_graph` (8.6 % at 1K, 19 % at 100K, one fast draw).
 
 Readings, against the landing records rather than against the historical tables:
 
-- Ring recycling: the assembly pair reads 43.4 / 44.7 µs against the landing run's own 45.4 / 48.3 µs candidate draws, i.e. 4–8 % apart on a row the section records as 1–2 % in-session: that is placement, not the lever. The @100K cells stay inert by mechanism (~2 µs/run ≈ ≤0.03 % of an 8.7–208 ms row).
-- The division is stream-only, and the `chain_*` pair shows it directly: the graph arm is `source → node → node → sink` and the stream arm is the identical two-stage closure chain, and at 1K the stream arm reads 34.9 µs while the graph arm reads 143.6 µs. The graph arm's @1K mass is the assembly (~43 µs) plus the pool's dispatch and close-cascade wake tail the attribution above leaves outside `graph/`, not per-item work.
-- The async-fed edge rule reproduces its gate: `fanin_async_*` 368 / 372 µs and `chain_async_*` 207 / 214 µs at 1K against the pre-rule 444–453 / 242–245 µs (−13…−19 %, the recorded band). The deep fan-in pair's @1K cells are that family's own floor — its draws read 2.06 / 2.11 ms, and its same-binary placebo reads +23 % — while its @100K cells are the rule's deliberate split floor, so the pair carries no number at 1K.
-- The sync @100K cells are inert to both changes and stay in their bands (`chain_cpu` 9.01 ms, `diamond_cpu` 10.44 ms, `fanin_cheap` 42.92 ms).
+- The sync @1K rows read what the division's landing measured: `chain_*` 34.4 µs (34.5 there), the assembly pair 15.2 / 16.1 (15.4 / 15.5), `diamond_cpu_graph` 57.7 (56.3) and `fanin_cheap_graph` 65.2 (67.7). The assembly pair is now ~45 % of the chain row (15.2–16.1 of 34.4 µs) where it was ~35 % of a 127–130 µs row: the division cut the row by 3.7× and the assembly by 2.8×, so the share it holds grew.
+- Both `chain_*` arms carry the division at this recording, so the identical two-stage chain is a wash: 34.4 vs 33.4 µs at 1K and 9.14 vs 8.95 ms at 100K. The 143.6 vs 34.9 µs gap the previous posture recorded was the division being stream-only, and it is closed; what is left of the graph-side per-run mass is the assembly pair's own 15–16 µs.
+- Ring recycling: the reuse returns ~1.8 µs/run (three rings at the landing's ~0.6 µs each), i.e. ~11 % of the 16 µs assembly row, against the −4.3 % it measured on the pre-division 41 µs row. The @100K cells stay inert by mechanism (~2 µs/run ≈ ≤0.03 % of a 9–208 ms row).
+- The async-fed edge rule still reproduces its gate where the rule applies: `fanin_async_*` 374 / 375 µs at 1K against the pre-rule 444–453 µs. `chain_async_*` reads 236 / 249 µs against the previous posture's 207 / 214: the division landing's same-binary probe read that row 235.7 µs for identical semantics, so these cells sit in the post-division binary's placement band (the landing's +16…+18 %), not on the rule (todograph `graph-async-1k-placement`). The deep fan-in pair's @1K cells are that family's own floor — its draws span 8 and 21 % — while its @100K cells are the rule's deliberate split floor.
+- The sync @100K cells are inert to all three changes (the division is cap-inert above 512 × pool threads) and stay in their historical bands (`chain_cpu` 9.14 ms, `diamond_cpu` 10.33 ms, `fanin_cheap` 42.26 ms).
 
 ## Graph-engine DAG shapes (`graph_shapes`, 2026-10-22)
 
@@ -409,7 +412,7 @@ The empty source still spawns every worker: the source feeder's job and both nod
 | `assembly_empty_graph/0` | 44.6 / 45.6 µs |
 | `assembly_one_graph/1` | 44.5 / 46.8 µs |
 
-The 1-item transit sits inside the row's spread: the assembly is the run. The @1K chain row (127–130 µs) therefore carries ~35 % per-run assembly, and this row's own spread (1–2 % ≈ 0.5–1 µs) is one to two orders tighter than the 130–460 µs rows the standing per-run levers (per-run ring construction, per-worker sender/receiver set builds, the `push_n` submit share) were last gated on. The first re-read against it (per-run ring construction) landed, see "Per-run graph ring recycling: landed" below.
+The 1-item transit sits inside the row's spread: the assembly is the run. The @1K chain row (127–130 µs) therefore carries ~35 % per-run assembly, and this row's own spread (1–2 % ≈ 0.5–1 µs) is one to two orders tighter than the 130–460 µs rows the standing per-run levers (per-run ring construction, per-worker sender/receiver set builds, the `push_n` submit share) were last gated on. The input-size-aware node division moved both sides of that ratio without flattening it: 34.4 µs for the chain row against 15.2–16.1 µs for the assembly, i.e. ~45 % ("Current posture" above). The first re-read against it (per-run ring construction) landed, see "Per-run graph ring recycling: landed" below.
 
 ## Per-run assembly attribution on the assembly-only caliber (2026-12-09)
 
@@ -578,3 +581,37 @@ Verdict: **not a serial close cascade at the default worker count.** Most downst
 The serial chain price shows up only when the cascade is exposed. Control with `SyncStageOptions::workers(1)` on both nodes (4 jobs, 384 runs): walk end 4.65 µs, tail **7.17 µs**, every job exits after the walk end, median park 0.93 µs (`a`) / 1.54 µs (`b`), **0.21 µs** from one hop's close to the next hop's start, and 2.9–3.8 µs submit→start for each of the four single jobs — i.e. **1.0–1.8 µs per hop** of close propagation, one `Thread::park` release per hop, `RegistryMulti::close` popping and unparking every registered receiver under the registry mutex. At 14 workers per hop those releases ride the batch's own start stagger, which is the stall the "~5 µs per hop" statistic mistook for the cascade.
 
 No lever lands: the exposed chain member is crossfire's blocking-waker close path (per-thread `park` is design C, a fork edit outside this scope), the crowd ramp it was thought to be is not in the row, and the two members the tail does hold — the batch dispatch→start latency and the waiter wake — are the closed item 1 and the falsified drain-gate poll. Caliber caveat: this session's box carried co-tenant load (load average 16, `bees` + `kswapd`), so the per-run tail ranges p10 5.3 / p50 13.4 / p90 39.5 µs; the phase totals still reproduce the table (walk end 24.7 µs incl. probe overhead vs 23.3 µs of phases, tail 13.4 vs 14.7, waiter 3.8 vs 3.6), and the structural reads above are per-run deltas and p5/p95 spreads, not totals. Reopening condition: a close/wake path that releases a hop's parked peers in one syscall — nothing on the graph side shortens a `Thread::park` release.
+## Input-size-aware node division (2026-12-09)
+
+`resolve_budget` (`graph/exec.rs`) divided the pool equally across the sync/expand nodes at every `n`, while the stream engine had been `n`-aware since the same window ([streaming.md](streaming.md) "Input-size-aware worker division"). The graph's unpinned nodes now take the same rule: `min(equal split of the remaining workers, ceil(n / 512))` (`WORKER_ITEM_QUANTUM` / `item_worker_cap`, shared with the stream engine in `builder/admission.rs`). Explicit `NodeOptions::workers` pins are deducted before the division and never capped; above `512 × pool_threads` items (16K at the default 32-core pool) the cap is inert.
+
+`n` is the run's source size (`GraphPlan::source_items`). Graph sources are lazy iterators, so a source contributes its exact length when its `size_hint` is exact (`Vec`, slices, ranges), and one whose length is only known after it runs (`source_async`, a filtered iterator) leaves the whole run's `n` unknown — the pool's equal split then stands, i.e. the pre-rule behavior. No runtime feedback. The cap is the division: the lease reservation (`admit`'s `worker_need`), each node's claim share (`per_worker_claim_cap` over the grant) and the edge capacities (`max(buffer_size, producers × 4)` with `producers` = the node's grant) all follow the reduced topology.
+
+Protocol: cross-build tourbillon replay interleave (`--compare fea8ee62`, the parent build re-spawned from the history cache), `taskset -c 1-31`, identical flags on both sides (`--precision 2 --min-samples 32 --max-time 10s --no-resume --confirm-draws 2`). `graph_shapes` only, no filter:
+
+| id | base | candidate | Δ | verdict |
+| --- | --- | --- | --- | --- |
+| `chain_cpu/1000/graph` | 120.9 µs | 34.5 µs | **−71.50 %** | improved (confirmed) |
+| `chain_cheap/1000/graph` | 120.6 µs | 34.5 µs | **−71.39 %** | improved (confirmed) |
+| `diamond_cpu_graph/1000` | 137.0 µs | 56.3 µs | **−58.89 %** | improved (confirmed) |
+| `diamond_cheap_graph/1000` | 138.2 µs | 56.3 µs | **−59.25 %** | improved (confirmed) |
+| `fanin_cheap_graph/1000` | 301.2 µs | 67.7 µs | **−77.53 %** | improved (confirmed) |
+| `assembly_empty_graph/0` | 40.9 µs | 15.5 µs | **−62.09 %** | improved (confirmed) |
+| `assembly_one_graph/1` | 44.2 µs | 15.4 µs | **−65.19 %** | improved (confirmed) |
+| `chain_async_cpu_graph/1000` | 208.0 µs | 241.9 µs | +16.27 % | regressed (placement, below) |
+| `chain_async_cheap_graph/1000` | 208.0 µs | 245.2 µs | +17.93 % | regressed (placement, below) |
+| `chain_*_graph/100000`, `diamond_*_graph/100000` | — | — | −0.66…+1.39 % | inconclusive / unchanged (cap-inert) |
+| `fanin_cheap_graph/100000` | 43.56 ms | 41.58 ms | −4.55 % | improved (draw skipped; that cell's documented bimodal mode) |
+| `fanin_async_cheap_graph/100000` | 49.49 ms | 50.88 ms | +2.81 % | regressed verdict (draw skipped; `source_async`: the rule never applies, family bimodality) |
+| `fanin_async8_*_graph/1000` | 1.48–2.07 ms | 1.90–2.06 ms | +39.5 / −8.5 % | inconclusive / improved (draw skipped; the deep fan-in's ±23 % floor, "Async-fed edge rings") |
+| `fanout_async_*_graph/{1000,100000}`, `fanin_async_*_graph/{1000,100000}` | — | — | −0.14…+1.24 % | inconclusive / unchanged |
+| drift controls: `chain_{cpu,cheap}/1000/stream`, `diamond_cpu_stream/1000` | — | — | −0.28 / −0.34 / −0.71 % | unchanged / inconclusive |
+| drift controls: the same three at @100K | — | — | −1.11…−0.03 % | inconclusive / unchanged |
+| rayon anchors (`sync_cpu_heavy`, separate target): `youpipe_par_map`, `rayon_par_iter`, `sequential` | — | — | +2.48 / +2.26 / −2.53 % @1K, +0.31 / +0.15 / −0.64 % @100K | inconclusive (unconfirmed) / unchanged |
+
+Readings:
+
+- The sync @1K graph rows move with the topology they build, not with their per-item work: the `chain` arm's 2 nodes go 15 → 2 workers each, the diamond's 4 nodes 7 → 2, the fan-in's single node 30 → 4 (`n` = 2000 for its two sources). The assembly pair confirms the mechanism directly: that topology's total pool-job count drops from 32 to 6, and the whole per-run assembly (plan walk, three edge rings, the spawn dispatch, the drain gate) reads 15.5 µs instead of 40.9. The same move collapses the `chain_*` graph-vs-stream @1K gap to ~2.5 µs (34.5 vs 32.0 µs stream arm): both sides now run the same handful of jobs, and the graph assembly layer's fixed deltas recorded above (23 µs on 2026-10-22, ~109 µs in the 2026-12-09 posture) were the granted-worker count, not the plan walk.
+- @100K is cap-inert by arithmetic (`ceil(100000 / 512) = 196 > 30` shared workers, `unpinned_grant_is_n_aware`), and the cells read flat; the two flagged rows are the fan families' recorded bimodal cells, and the async fan-in rows never take the rule (`source_async` has no length).
+- The async `chain_*` @1K regression is binary placement, not the rule. The same binary with the rule switched off through a temporary probe (`YOUPIPE_GRAPH_DIVISION_OFF`, removed with the study, `--track-env` + `--compare` on identical flags) reads 235.7 µs for the row, i.e. ~15 % above the parent build's 204 µs for identical semantics and topology — `codegen-units = 1` moves every async-path leaf with the source, the class the ring-cache and edge-ring studies record as the async family's 12–69 % band. The rule's own contribution on top of that is +1.3…+1.4 % (the same-binary pair), unconfirmed. Its @100K twin is +1.39 % (inert by arithmetic). The two async `fanin_async8` @1K cells sit on their own ±23 % floor (same-binary placebo, "Async-fed edge rings").
+- The drift controls stayed inside their bands (stream arms ≤0.7 % at 1K, ≤1.1 % @100K; the rayon anchors' @1K fused rows +2.3…+2.5 % unconfirmed is the documented layout lottery on a path this diff does not reach).

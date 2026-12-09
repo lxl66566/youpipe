@@ -55,6 +55,25 @@ fn async_fed_edges_get_deep_rings() {
     );
 }
 
+/// The division's input size is the sum of the sources' exact lengths, and
+/// stays unknown when any source's length is only known after it runs.
+#[test]
+fn source_items_are_exact_or_unknown() {
+    let mut g = graph();
+    g.source("range", 0..1_000u64);
+    g.source("vec", vec![0u64; 24]);
+    assert_eq!(g.plan.source_items(), Some(1_024));
+
+    let mut g = graph();
+    let v = vec![0u64; 10];
+    g.source("filtered", v.into_iter().filter(|x| *x == 0));
+    assert_eq!(g.plan.source_items(), None);
+
+    let mut g = graph();
+    let _ = g.source_async("async", || std::future::ready(Some(1u64)));
+    assert_eq!(g.plan.source_items(), None);
+}
+
 /// Two nodes in a cycle never reach in-degree zero; the panic names them.
 #[test]
 #[should_panic(expected = "cycle detected")]

@@ -118,13 +118,18 @@ pub(crate) struct NodeOpts {
     pub(crate) io_concurrency: Option<NonZeroUsize>,
 }
 
-/// One registered node: name, kind, fanout capability, option pins and the
-/// type-erased spawn step built at registration.
+/// One registered node: name, kind, fanout capability, option pins, the
+/// source-item count where one is known up front and the type-erased spawn
+/// step built at registration.
 pub(crate) struct NodePlan {
     pub(crate) name: Arc<str>,
     pub(crate) kind: NodeKind,
     pub(crate) fanout: Fanout,
     pub(crate) opts: NodeOpts,
+    /// Source nodes only: the registered iterator's exact item count, `None`
+    /// when it is only known after the run starts (async sources, iterators
+    /// whose `size_hint` is not exact).
+    pub(crate) items: Option<usize>,
     pub(crate) spawn: SpawnStep,
 }
 
@@ -194,9 +199,32 @@ impl GraphPlan {
             kind,
             fanout,
             opts,
+            items: None,
             spawn,
         });
         id
+    }
+
+    /// Record source node `id`'s item count for the input-size-aware
+    /// division (see [`Self::source_items`]).
+    pub(crate) fn set_source_items(&mut self, id: usize, items: Option<usize>) {
+        self.nodes[id].items = items;
+    }
+
+    /// The run's input size for the input-size-aware division: the sum of
+    /// every source's exact item count, or `None` when a source's length is
+    /// only known after it runs — the division then keeps the pool's equal
+    /// split.
+    pub(crate) fn source_items(&self) -> Option<usize> {
+        let mut total = 0usize;
+        for node in &self.nodes {
+            match node.kind {
+                NodeKind::Source => total += node.items?,
+                NodeKind::SourceAsync => return None,
+                _ => {},
+            }
+        }
+        Some(total)
     }
 
     /// Validate the topology and compute its topological order.

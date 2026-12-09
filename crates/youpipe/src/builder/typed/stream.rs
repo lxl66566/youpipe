@@ -35,7 +35,7 @@ use crate::state::{
 };
 use crate::{
     builder::{
-        admission::{ParkingLease, admit},
+        admission::{ParkingLease, admit, item_worker_cap},
         config::{AsyncTxGate, ChainFloor, PipelineConfig, ShardDepth, Workload},
     },
     executor::compute::ComputePool,
@@ -1159,29 +1159,6 @@ impl StageBudget {
     }
 }
 
-/// Items per granted worker in the default (unpinned) stage division: a stage
-/// gets at most `ceil(n / WORKER_ITEM_QUANTUM)` workers.
-///
-/// Per-item cost carries a ring-contention term proportional to the stage's
-/// grant (~7 ns per granted worker per item: one claim-side ring-head CAS
-/// cadence per item split over the crowd) while the per-run setup is linear
-/// in the grant as well, so at small `n` an equal division of the pool is
-/// slower than a handful of workers with no per-item work to amortize it on.
-/// The quantum only binds below `QUANTUM * pool_threads` items (16K at the
-/// default 32-core division) — above that the division is the pool's
-/// unchanged. Explicit pins (`with_compute_workers`,
-/// `SyncStageOptions::workers`) bypass the cap: [`StageBudget::default_workers`]
-/// divides only the unpinned remainder.
-const WORKER_ITEM_QUANTUM: usize = 512;
-
-/// Default worker cap for an `n`-item run, see [`WORKER_ITEM_QUANTUM`].
-///
-/// Floored at 1: the parking lease's reservation assumes every unpinned
-/// stage's `>= 1` grant (see `resolve_admission`).
-fn item_worker_cap(n: usize) -> usize {
-    n.div_ceil(WORKER_ITEM_QUANTUM).max(1)
-}
-
 // ── Ordering modes (todo #5: `ordered()` + `expand()` via batched payloads) ──
 
 /// Compile-time ordering mode of a [`StreamPipe`]. Selects, at the type
@@ -2042,7 +2019,7 @@ pub struct StreamCtx<'a, R: AsyncRuntime = DefaultRuntime> {
     /// from the worker budget: explicit `SyncStageOptions::workers` pins are
     /// deducted from `compute_workers` first, then the remainder is divided
     /// equally across the unpinned sync stages (clamped to ≥ 1) and capped at
-    /// one worker per [`WORKER_ITEM_QUANTUM`] items (an `n`-aware division —
+    /// one worker per 512 items ([`item_worker_cap`], an `n`-aware division —
     /// the cap sets the topology, not just a hint). A stage's
     /// actual worker count is resolved in `StreamCtx::stage_workers`, which
     /// consults the stage's own `SyncStageOptions` before falling back here.
@@ -6773,8 +6750,8 @@ struct Admission {
 /// parallelism and the dispatch mode (pool jobs vs dedicated OS threads).
 ///
 /// The default division is `n`-aware: unpinned stages divide the pool's
-/// remaining thread slots but never exceed one worker per
-/// [`WORKER_ITEM_QUANTUM`] items ([`item_worker_cap`]), which is what sets
+/// remaining thread slots but never exceed one worker per 512 items
+/// ([`item_worker_cap`]), which is what sets
 /// the run's topology (ring capacities, shard count, worker grants) for a
 /// small input. Explicit worker pins are outside that division and
 /// uncapped.

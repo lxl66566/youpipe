@@ -6,7 +6,7 @@ mod typed;
 
 // Shared lifecycle and admission helpers the graph engine and both engines'
 // runner cores reuse (see typed/mod.rs and admission.rs).
-pub(crate) use admission::{ParkingLease, admit};
+pub(crate) use admission::{ParkingLease, admit, item_worker_cap};
 pub use config::{
     AsyncTxGate, ChainFloor, FilterCollectMode, PipelineConfig, ShardDepth, Workload,
 };

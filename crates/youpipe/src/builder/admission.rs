@@ -171,3 +171,25 @@ pub(crate) fn admit(
         }
     }
 }
+
+/// Items per granted worker in the default division of both engines: an
+/// unpinned sync/expand unit is capped at `ceil(n / WORKER_ITEM_QUANTUM)`
+/// workers (see [`item_worker_cap`]).
+///
+/// Per-item cost carries a ring-contention term proportional to the unit's
+/// grant (~7 ns per granted worker per item: one claim-side ring-head CAS
+/// cadence per item split over the crowd) while the per-run setup is linear
+/// in the grant as well, so at small `n` an equal split of the pool is
+/// slower than a handful of workers with no per-item work to amortize it on.
+/// The quantum only binds below `QUANTUM * pool_threads` items (16K at the
+/// default 32-core division) — above that the division is the pool's
+/// unchanged.
+pub(crate) const WORKER_ITEM_QUANTUM: usize = 512;
+
+/// Default worker cap for an `n`-item run, see [`WORKER_ITEM_QUANTUM`].
+///
+/// Floored at 1: the parking lease's reservation assumes every unpinned
+/// unit's `>= 1` grant (see [`admit`]).
+pub(crate) fn item_worker_cap(n: usize) -> usize {
+    n.div_ceil(WORKER_ITEM_QUANTUM).max(1)
+}

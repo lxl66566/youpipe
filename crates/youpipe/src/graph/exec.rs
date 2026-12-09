@@ -15,8 +15,8 @@ use super::{
 };
 use crate::{
     builder::{
-        PanicSlot, ParkingLease, PipelineConfig, admit, floored_channel_capacity, record_panic,
-        resume_stored_panic,
+        PanicSlot, ParkingLease, PipelineConfig, admit, floored_channel_capacity, item_worker_cap,
+        record_panic, resume_stored_panic,
     },
     executor::compute::ComputePool,
     handoff::{
@@ -457,14 +457,11 @@ pub(crate) fn downcast_endpoints<T: 'static>(
 pub(crate) fn source_spawn<T, I, D>(iter: I) -> SpawnStep
 where
     T: Send + Unpin + 'static,
-    I: IntoIterator<Item = T>,
+    I: Iterator<Item = T> + Send + 'static,
     // The feeder job runs on a pool worker / dedicated thread; the iterator
     // crosses the thread boundary once.
-    I::IntoIter: Send + 'static,
     D: Delivery<T> + From<Vec<SyncSender<T>>>,
 {
-    // Convert up front so the Send bound is carried by the iterator itself.
-    let iter = iter.into_iter();
     Box::new(
         move |core: &GraphCore,
               _workers: usize,
@@ -644,6 +641,16 @@ struct OutEdge {
 /// source feeders and sinks are the fixed lease jobs, sync/expand nodes the
 /// divided units. Async nodes run on the async runtime and consume no pool
 /// slot; bridge threads are always dedicated.
+///
+/// The division is `n`-aware: an unpinned sync/expand node gets at most one
+/// worker per 512 items ([`item_worker_cap`]) of the run's source size
+/// ([`GraphPlan::source_items`]), because a granted worker's per-item
+/// ring-contention term and its per-run setup are linear in the grant while
+/// a small `n` has nothing to amortize them on. Explicit `NodeOptions::workers`
+/// pins are never capped, and the cap is inert above `512 * pool_threads`
+/// items. The cap is the division itself, so the lease reservation, the
+/// per-node claim share and the edge capacities all follow the reduced
+/// topology.
 fn resolve_budget(plan: &GraphPlan, config: &PipelineConfig, pool: &ComputePool) -> RunPlan {
     let feeders = plan
         .nodes
@@ -670,15 +677,11 @@ fn resolve_budget(plan: &GraphPlan, config: &PipelineConfig, pool: &ComputePool)
         .sum();
     let unpinned_divided = divided.len() - divided.iter().filter(|o| o.workers.is_some()).count();
 
-    let share_of = |budget: usize| -> usize {
-        if unpinned_divided == 0 {
-            return 1;
-        }
-        (budget.saturating_sub(pinned_workers) / unpinned_divided).max(1)
-    };
-
+    // The run's known input size: `None` when a source's length is only
+    // known after it runs, in which case the pool's equal split stands.
+    let items = plan.source_items();
     let d = admit(pool, config, feeders + sinks, |worker_budget| {
-        let share = share_of(worker_budget);
+        let share = unpinned_share(worker_budget, pinned_workers, unpinned_divided, items);
         (share, pinned_workers + unpinned_divided * share)
     });
 
@@ -714,6 +717,23 @@ struct RunPlan {
     lease: Option<ParkingLease>,
     /// Per-node worker count (async nodes: in-flight slot count).
     workers: Vec<usize>,
+}
+
+/// Worker grant of one unpinned sync/expand node: the pool's remaining
+/// worker budget after the pins, divided equally (min 1) and capped at
+/// [`item_worker_cap`] of the run's input size. `items` is `None` when the
+/// graph cannot know `n` before the run, which leaves the pool's split.
+fn unpinned_share(
+    worker_budget: usize,
+    pinned_workers: usize,
+    unpinned_nodes: usize,
+    items: Option<usize>,
+) -> usize {
+    if unpinned_nodes == 0 {
+        return 1;
+    }
+    let share = (worker_budget.saturating_sub(pinned_workers) / unpinned_nodes).max(1);
+    items.map_or(share, |n| share.min(item_worker_cap(n)))
 }
 
 /// Execute one graph to whole-graph EOF.
@@ -882,6 +902,31 @@ pub(crate) fn run_graph<R: AsyncRuntime>(builder: GraphBuilder<R>) -> std::io::R
     core.done.wait();
     resume_stored_panic(&core.panic);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unpinned_share;
+
+    /// The unpinned grant is `n`-aware: `ceil(n / 512)` per node, floored at
+    /// 1, inert above `512 * pool_threads` items; pins leave the division
+    /// before the cap and are never capped themselves.
+    #[test]
+    fn unpinned_grant_is_n_aware() {
+        // One sync node on the default 32-worker division.
+        assert_eq!(unpinned_share(32, 0, 1, Some(1)), 1);
+        assert_eq!(unpinned_share(32, 0, 1, Some(1_000)), 2);
+        assert_eq!(unpinned_share(32, 0, 1, Some(10_000)), 20);
+        assert_eq!(unpinned_share(32, 0, 1, Some(100_000)), 32);
+        assert_eq!(unpinned_share(8, 0, 1, Some(16_000)), 8);
+        // A source whose length is only known after the run: the split stands.
+        assert_eq!(unpinned_share(32, 0, 1, None), 32);
+        // The diamond's four divided nodes split the pool first.
+        assert_eq!(unpinned_share(32, 0, 4, Some(1_000)), 2);
+        // Pins are deducted before the division and stay uncapped.
+        assert_eq!(unpinned_share(32, 8, 1, Some(1_000)), 2);
+        assert_eq!(unpinned_share(32, 32, 1, Some(1_000)), 1);
+    }
 }
 
 /// The run's completion gate: no waiter may return with a job outstanding, and

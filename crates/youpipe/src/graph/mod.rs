@@ -59,9 +59,11 @@ pub use crate::builder::{AsyncStageOptions, SyncStageOptions};
 /// Per-node tuning for sync graph nodes ([`GraphBuilder::node_with`] /
 /// [`GraphBuilder::node_expand_with`]): the streaming [`SyncStageOptions`]
 /// under its graph name. `workers` pins the node's ComputePool worker count
-/// (default: the run budget split evenly, every node at least one); `buffer`
-/// pins the capacity of every outgoing edge of the node (default: the
-/// configured `buffer_size` floored at the node's producer count × 4).
+/// (default: the run budget split evenly, every node at least one, capped at
+/// one worker per 512 items of the run's known source size — `ceil(n / 512)`;
+/// a pin is never capped); `buffer` pins the capacity of every outgoing edge
+/// of the node (default: the configured `buffer_size` floored at the node's
+/// producer count × 4).
 pub type NodeOptions = SyncStageOptions;
 
 /// Per-node tuning for async graph nodes (`GraphBuilder::node_async_with`,
@@ -201,6 +203,11 @@ impl<R: AsyncRuntime> GraphBuilder<R> {
     /// Iterator source: a single feeder pulls `iter` and moves each item
     /// into the source's single outgoing edge (no `Clone` bound). To feed
     /// several consumers use [`source_broadcast`](Self::source_broadcast).
+    ///
+    /// When `iter` reports its length up front (a `Vec`/slice-backed
+    /// iterator), it joins the run's input size and the default sync/expand
+    /// worker division caps at `ceil(n / 512)` workers per node (see
+    /// [`NodeOptions`]).
     pub fn source<T, I>(&mut self, name: impl Into<Arc<str>>, iter: I) -> NodeHandle<(), T>
     where
         T: Send + Unpin + 'static,
@@ -208,13 +215,16 @@ impl<R: AsyncRuntime> GraphBuilder<R> {
         // The single feeder job pulls the iterator on another thread.
         I::IntoIter: Send + 'static,
     {
+        let iter = iter.into_iter();
+        let items = exact_item_count(&iter);
         let id = self.plan.push_node(
             name.into(),
             plan::NodeKind::Source,
             plan::Fanout::Move,
             plan::NodeOpts::default(),
-            exec::source_spawn::<T, I, Unicast<T>>(iter),
+            exec::source_spawn::<T, I::IntoIter, Unicast<T>>(iter),
         );
+        self.plan.set_source_items(id, items);
         self.plan.handle(id)
     }
 
@@ -233,13 +243,16 @@ impl<R: AsyncRuntime> GraphBuilder<R> {
         // The single feeder job pulls the iterator on another thread.
         I::IntoIter: Send + 'static,
     {
+        let iter = iter.into_iter();
+        let items = exact_item_count(&iter);
         let id = self.plan.push_node(
             name.into(),
             plan::NodeKind::Source,
             plan::Fanout::Broadcast,
             plan::NodeOpts::default(),
-            exec::source_spawn::<T, I, Broadcast<T>>(iter),
+            exec::source_spawn::<T, I::IntoIter, Broadcast<T>>(iter),
         );
+        self.plan.set_source_items(id, items);
         self.plan.handle(id)
     }
 
@@ -898,6 +911,14 @@ macro_rules! collect_set_tuple {
 collect_set_tuple!((A, 0), (B, 1));
 collect_set_tuple!((A, 0), (B, 1), (C, 2));
 collect_set_tuple!((A, 0), (B, 1), (C, 2), (D, 3));
+
+/// Exact item count of a source iterator: `size_hint`'s upper bound equals
+/// its lower bound. Sources whose length is not known up front (a filtered
+/// iterator, an async source) leave the run's input size unknown.
+fn exact_item_count<I: Iterator>(iter: &I) -> Option<usize> {
+    let (lower, upper) = iter.size_hint();
+    (upper == Some(lower)).then_some(lower)
+}
 
 /// Move the accumulated items out of a collect-sink buffer. `mem::take` under
 /// the lock works even while a finished worker's `Arc` clone is still
