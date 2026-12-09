@@ -19,12 +19,12 @@ fn test_scope_range_matches_materialized() {
         let gen_out = s
             .pipe_range(37..10_037)
             .map(|i: usize| (i as u64) * factor)
-            .filter(|x: &u64| x % 5 == 0)
+            .filter(|x: &u64| x.is_multiple_of(5))
             .collect();
         let mat_out = s
             .pipe(37..10_037)
             .map(|i: usize| (i as u64) * factor)
-            .filter(|x: &u64| x % 5 == 0)
+            .filter(|x: &u64| x.is_multiple_of(5))
             .collect();
         (gen_out, mat_out)
     });
@@ -49,7 +49,7 @@ fn test_scope_range_terminals_match_materialized() {
                 |a, b| a + b,
             ),
             s.pipe_range(0..5_000)
-                .filter(|x: &usize| x % 2 == 0)
+                .filter(|x: &usize| x.is_multiple_of(2))
                 .count(),
         );
         let m = (
@@ -60,7 +60,9 @@ fn test_scope_range_terminals_match_materialized() {
             s.pipe(0..5_000)
                 .map(|i: usize| i as u64)
                 .fold(0u64, |a, x| a + x % 7, |a, b| a + b),
-            s.pipe(0..5_000).filter(|x: &usize| x % 2 == 0).count(),
+            s.pipe(0..5_000)
+                .filter(|x: &usize| x.is_multiple_of(2))
+                .count(),
         );
         (g, m)
     });

@@ -45,7 +45,7 @@ fn main() {
 
     // Async branch: simulated IO wait on the tokio runtime (M:N futures).
     let fetched = g.node_async("fetch_meta", |x: u64| async move {
-        if x % 10 == 0 {
+        if x.is_multiple_of(10) {
             tokio::time::sleep(std::time::Duration::from_millis(2)).await;
         }
         x.wrapping_add(1)

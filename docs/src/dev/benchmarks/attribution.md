@@ -680,3 +680,53 @@ Mechanism (upstream 0.13 sources, tag `parking_lot-v0.13.0`): per-op futex sysca
 Decision: **parking_lot is held on the 0.12 line** for this train (`crates/youpipe-sys/Cargo.toml` carries the reason; the whole graph resolves 0.12.5 so the crossfire registry rides the same pin). Post-pin re-check on the released build: `fence_pair_cpu/100000/split` −0.07 % unchanged, `cancel_quad_cpu/100000/merged` −20.31 % improved; `cancel_pair_cpu/100000` read +20.83 % ±11 % on one draw and −25.11 % ±6.77 % improved on a forced fresh redraw (`--rerun`), i.e. inside the family's noise band, not a residual.
 
 Rows that regressed on both the 0.13 and the pin-back tree (sharded_term's ~1–2 % scatter, `channel_throughput/youpipe_mpmc/100000` +6.6/+3.4 %, io oversub trend) are shared with the pin-back and therefore not parking_lot: small, mostly unconfirmed, consistent with the cross-build layout band. The gungraun leaf-loop canary moved 1 615 996 → 1 710 905 Ir (+5.9 %) identically under both parking_lot versions — a cross-tree/toolchain codegen drift since the table above was recorded, not a dependency effect; re-anchor pending (todo).
+
+### Correction (2026-12-10): the parking_lot verdict was drift, not regression
+
+A controlled same-session A/B — same tree, two `sync_fuse` bench binaries differing *only* in the parking_lot version (0.12.5 vs 0.13.0, version verified via the registry source paths embedded in the binaries), alternating fresh draws (`--no-resume` / `--rerun fence_pair_cpu`) under the machine lock — falsified every flagged id above:
+
+| id (fresh same-session draws) | 0.12.5 | 0.13.0 | verdict |
+| --- | --- | --- | --- |
+| `fence_pair_cpu/100000/split` (2 fresh pair runs + 2 `--rerun` draws/side) | 5.98–6.08 ms | 5.84–6.15 ms | −2.4 %…+2.5 %, sign unstable — flat |
+| `cancel_quad_cpu/100000/merged` | 11.74 ms | 11.05 ms | 0.13 *faster* by 5.9 % |
+| `cancel_quad_cpu/100000/split` | 5.642 ms | 5.655 ms | flat (+0.2 %) |
+
+The full tourbillon history corroborates: every cached run of `fence_pair_cpu/100000/split` across all sessions and workspaces (baseline dirs, pin-back dir, replays) reads 5.94–6.51 ms — a 3.5× reading never existed in stored samples, and the campaign's own 0.13-side wide replay had already read this id at +0.02 % unchanged. The +246.65 %/+30.96 %/+10.94 % table above was therefore cross-session loaded-mode drift — the same artifact class diagnosed for the broad flags — that slipped past the `†cross-session` precondition, and the pin-back "controls" were drift reads of the same kind. The mechanism story (early-release unlock, removed TOKEN_HANDOFF) is real in isolation but youpipe's bench shapes do not sit in its pathological regime: a standalone repro (Mutex+Condvar 2-party handoff under CAS bargers) shows +30…48 % wall and +11 % futex syscalls on 0.13, while a multi-waiter notify_all shape shows 0.13 *winning* by 27× and a saturated single-mutex hub by 44×.
+
+Consequences: the drafted upstream issue was never sent (correctly, in hindsight); the pin was lifted the same day — the whole graph moved to parking_lot 0.13.0 (youpipe-sys and the crossfire registry together, verified via `cargo tree --workspace -i parking_lot`) after the fast gates (nextest/doctest/clippy/check) and the miri gate re-ran green on the bumped tree. The synthetic convoy phenomenon remains the only parking_lot 0.13 effect this session demonstrated.
+
+### Post-unpin wide-coverage A/B (2026-12-10, second session)
+
+A dedicated interleaved A/B remeasured the unpin across every bench family that touches the pool's park/wake paths or the crossfire registry lock — same-session two-binary protocol again (tree at the unpin commit, binaries differing only in the parking_lot version, embedded registry paths verified, `--rerun` fresh draws, `--gc 32`, alternating ≥2 rounds per family; suspicious ids deepened to 4–6 rounds):
+
+- **sync_fuse fence/cancel, 6 ids** — all flat, sign-unstable across 3–6 draws per side; `fence_pair_cpu/100000/split` reads 5.91–6.22 ms, inside the historical 5.94–6.51 ms band. The correction above reproduces in full.
+- **Improvements, sign-stable across 4/4 rounds each** (cross-binary layout not excluded, so recorded as leaning, not proven): `mixed_load/youpipe_stream_cpu/100000` −6.7 % median (paired −11.6/−3.8/−8.5/−3.5), `pool_reuse/global_default/100000` −3.5 % (−6.1/−1.7/−10.3/−0.9).
+- **Flat**: `channel_throughput/youpipe_mpmc` (−1.2 %); `youpipe_mpsc/100000` first read +9…+15 % but inverted sign over 3 added draws (−3.2/+2.5) back to flat — that row's std-free controls swing ±16–86 % across binaries, so its solo rows carry heavy cross-binary layout noise. sharded_term's 8 cpu-family leaves all flat within their 8–18 % scatter. sync_vs_rayon and async_vs_tokio control rows clean (rayon rows −4.8…+2.1 %).
+- **Two negative signals investigated and dismissed or bounded**: `sharded_term/single_ordered_cpu/100000/shared` solo medians read +12.5 % (4/5 draws double-digit), but the same-binary in-process pair (sharded vs shared, immune to cross-binary layout) moved only −3.8 pp between the versions — a real +12 % lock effect would shift the pair delta ~6 pp; classified as cross-binary layout/high-scatter artifact. `stream_pipeline/with_fence/100000` (async fence shape) reads 0.13 slower 4/4 rounds but only +2.2 % median, below the 5 % confirmation line, with the 0.12 side drifting upward on its own (8.39→8.65 ms).
+
+Verdict: **no confirmable regression from parking_lot 0.13.0 anywhere in the covered families**; the pool park/wake shapes lean slightly *improved*. The complete per-id tables (both-side medians and every paired-round delta) are inlined below.
+
+Full per-id readings (0.12.5 median / 0.13.0 median / paired-round deltas, in % for 0.13 vs 0.12.5):
+
+| id | 0.12.5 | 0.13.0 | paired deltas | verdict |
+| --- | --- | --- | --- | --- |
+| `fence_pair_cpu/100000/split` | 5.974 ms | 6.011 ms | +0.8 / −3.5 / +1.9 | flat, sign-unstable |
+| `fence_pair_cpu/100000/merged` | 8.549 ms | 8.481 ms | +0.3 / +4.1 / −2.8 | flat, sign-unstable |
+| `cancel_pair_cpu/100000/merged` | 11.62 ms | 11.84 ms | +13.6 / −1.3 / +7.4 / −2.6 / −3.4 | flat, sign-unstable (5 rounds) |
+| `cancel_pair_cpu/100000/split` | 9.226 ms | 9.12 ms | +1.3 / −0.7 / −1.3 / −0.8 / −3.7 | flat |
+| `cancel_quad_cpu/100000/merged` | 11.71 ms | 11.935 ms | +2.5 / +0.4 / +1.4 | flat |
+| `cancel_quad_cpu/100000/split` | 5.619 ms | 5.570 ms | −6.3 / +0.9 / −0.4 | flat |
+| `mixed_load/youpipe_stream_cpu/100000` | 82.85 µs | 77.28 µs | −11.6 / −3.8 / −8.5 / −3.5 | 0.13 faster, 4/4 same sign |
+| `mixed_load/rayon_par_iter/100000` (control) | 91.3 µs | 92.3 µs | +1.3 / +1.0 | flat |
+| `mixed_load/tokio_spawn_blocking_cpu/100000` | 231.2 ms | 230.5 ms | +0.3 / −0.9 | flat |
+| `channel_throughput/youpipe_mpmc/100000` | ~995 µs | ~984 µs | +0.2 / −2.5 | flat |
+| `channel_throughput/youpipe_mpsc/100000` | 1603 µs | 1644 µs | +15.1 / +8.9 / −3.2 / +2.5 | flat; solo rows of this bench carry heavy cross-binary layout noise (its std controls swing ±16–86 %) |
+| `pool_reuse/global_default/100000` | 102.3 µs | 98.6 µs | −6.1 / −1.7 / −10.3 / −0.9 | 0.13 faster, 4/4 same sign |
+| sharded_term's 8 cpu-family leaves | — | — | −13…+7 % each, sign-unstable | flat within 8–18 % scatter |
+| `single_unordered_cpu/100000/sharded` | — | — | −11.9 / −3.8 / −18.4 | 0.13 faster, 3/3 (leaning) |
+| `single_ordered_cpu/100000/shared` (solo) | — | — | −0.7 / +12.2 / +9.7 / +17.4 / +12.5 | dismissed: the same-binary pair moved only −3.8 pp between versions (layout artifact) |
+| `stream_pipeline/with_fence/100000` | 8.506 ms | 8.69 ms | +3.9 / +2.5 / +2.4 / +0.2 | 0.13 slower, 4/4 same sign but +2.2 % < 5 % confirmation line; 0.12 side self-drifts 8.39→8.65 ms |
+| sync_vs_rayon youpipe rows | — | — | −4.0…+5.2 | flat |
+| `sync_filter/youpipe_filter_map_owned/100000` | — | — | −5.0 / −5.0 | 0.13 faster (at threshold, leaning) |
+| rayon control rows | — | — | −4.8…+2.1 | flat |
+| async_vs_tokio rows | — | — | +1.4…−4.2 | flat |

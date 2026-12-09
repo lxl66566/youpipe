@@ -608,7 +608,7 @@ mod tests {
         let data: Vec<u32> = (0..1000).collect();
         let got: Vec<String> = pipe_ref(&data)
             .map(|&x: &u32| x * 2)
-            .filter(|x: &u32| x % 3 == 0)
+            .filter(|x: &u32| x.is_multiple_of(3))
             .map(|x: u32| format!("v{x}"))
             .collect();
         let want: Vec<String> = (0..1000u32)

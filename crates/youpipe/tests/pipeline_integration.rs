@@ -112,7 +112,7 @@ fn test_owned_filter_panic_drop_accounting() {
 
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         let out: Vec<u64> = pipe(items)
-            .filter(|d: &DropCounter| d.val % 2 == 0)
+            .filter(|d: &DropCounter| d.val.is_multiple_of(2))
             .map(move |d: DropCounter| {
                 assert!(d.val != panic_at, "boom");
                 d.val
@@ -321,7 +321,7 @@ fn test_pipe_range_filter_chain() {
     // arithmetic; correctness must match the plain `pipe(range)` result.
     let r: Vec<usize> = pipe_range(1_000_000..1_020_000)
         .map(|i: usize| i.wrapping_mul(3))
-        .filter(|x: &usize| x % 3 == 0)
+        .filter(|x: &usize| x.is_multiple_of(3))
         .collect();
     let expected: Vec<usize> = (1_000_000..1_020_000)
         .map(|i: usize| i.wrapping_mul(3))
@@ -362,7 +362,7 @@ fn test_pipe_range_filter_panic_drop_accounting() {
         let out: Vec<DropCounter> = pipe_range(0..n)
             // Keep ~2/3 so survivor writes and drops interleave with the
             // panic across leaves.
-            .filter(|i: &usize| i % 3 != 0)
+            .filter(|i: &usize| !i.is_multiple_of(3))
             .map(move |i: usize| {
                 assert!(i != panic_at, "boom");
                 c.fetch_add(1, Ordering::Relaxed);
@@ -389,7 +389,7 @@ fn test_pipe_range_filter_for_each() {
     let c = count.clone();
     pipe_range(0..8_000)
         .map(|i: usize| i * 2)
-        .filter(|x: &usize| x % 4 == 0)
+        .filter(|x: &usize| x.is_multiple_of(4))
         .for_each(move |_x: usize| {
             c.fetch_add(1, Ordering::Relaxed);
         });
@@ -1052,13 +1052,13 @@ fn test_stream_ordered_expand_nested() {
     let r: Vec<u64> = stream(0..10u64)
         .ordered()
         .expand_emit(|x: u64, out: &mut Vec<u64>| {
-            if x % 3 != 0 {
+            if !x.is_multiple_of(3) {
                 out.push(x);
                 out.push(x + 100);
             }
         })
         .expand_emit(|y: u64, out: &mut Vec<u64>| {
-            if y % 2 == 0 {
+            if y.is_multiple_of(2) {
                 out.push(y);
                 out.push(y + 1000);
             }
@@ -1115,7 +1115,7 @@ fn test_stream_ordered_expand_downstream_chain() {
         .stage(|x: u64| x * 2)
         .ordered()
         .expand_emit(|x: u64, out: &mut Vec<u64>| {
-            if x % 4 != 0 {
+            if !x.is_multiple_of(4) {
                 out.push(x);
                 out.push(x + 1);
             }
@@ -1136,7 +1136,7 @@ fn test_stream_ordered_expand_downstream_chain() {
     let count = stream(0..10u64)
         .ordered()
         .expand_emit(|x: u64, out: &mut Vec<u64>| {
-            if x % 2 == 0 {
+            if x.is_multiple_of(2) {
                 out.push(x);
             }
         })
@@ -1210,7 +1210,7 @@ fn test_stream_ordered_expand_stage_async() {
     let r: Vec<u64> = stream(0..n)
         .ordered()
         .expand_emit(|x: u64, out: &mut Vec<u64>| {
-            if x % 2 == 0 {
+            if x.is_multiple_of(2) {
                 out.push(x);
                 out.push(x + 1);
             }

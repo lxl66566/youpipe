@@ -469,7 +469,7 @@ fn main() {
                     pipe(0..size)
                         .with_workload(Workload::Unbalanced)
                         .for_each(move |i: u64| {
-                            let micros = if i % 10 == 0 {
+                            let micros = if i.is_multiple_of(10) {
                                 2000
                             } else {
                                 100
@@ -495,7 +495,7 @@ fn main() {
                         .with_compute_pool(pool.clone())
                         .with_workload(Workload::Unbalanced)
                         .for_each(move |i: u64| {
-                            let micros = if i % 10 == 0 {
+                            let micros = if i.is_multiple_of(10) {
                                 2000
                             } else {
                                 100
@@ -521,7 +521,7 @@ fn main() {
                         .with_oversubscribe(2)
                         .with_workload(Workload::Unbalanced)
                         .for_each(move |i: u64| {
-                            let micros = if i % 10 == 0 {
+                            let micros = if i.is_multiple_of(10) {
                                 2000
                             } else {
                                 100
@@ -548,7 +548,7 @@ fn main() {
                             .with_compute_pool(pool.clone())
                             .with_workload(Workload::Unbalanced)
                             .for_each(move |i: u64| {
-                                let micros = if i % 10 == 0 {
+                                let micros = if i.is_multiple_of(10) {
                                     2000
                                 } else {
                                     100
@@ -569,7 +569,7 @@ fn main() {
                         let sum = Arc::new(AtomicU64::new(0));
                         let s = sum.clone();
                         (0..size).into_par_iter().for_each(move |i: u64| {
-                            let micros = if i % 10 == 0 {
+                            let micros = if i.is_multiple_of(10) {
                                 2000
                             } else {
                                 100

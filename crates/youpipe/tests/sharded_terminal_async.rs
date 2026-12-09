@@ -90,7 +90,7 @@ fn sharded_async_terminal_semantics() {
         .with_cancel(inert_cancel())
         .ordered()
         .expand_emit(|x: u64, out: &mut Vec<u64>| {
-            if x % 2 == 0 {
+            if x.is_multiple_of(2) {
                 out.push(x);
                 out.push(x.wrapping_add(1));
             }

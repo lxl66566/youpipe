@@ -11,9 +11,6 @@ jobs:
   test:
     name: cargo test
     runs-on: ubuntu-latest
-    env:
-      SCCACHE_GHA_ENABLED: "true"
-      RUSTC_WRAPPER: "sccache"
     steps:
       - uses: actions/checkout@v6
       # Docs edits land through PRs like code; gate intra-book links before
@@ -23,8 +20,7 @@ jobs:
       # clones its own input times an unaccounted memcpy (same class as the
       # 2026-12-09 audit). Source scan only, no toolchain needed.
       - run: perf/verify/bench-setup.sh
-      - name: Setup sccache-cache
-        uses: mozilla-actions/sccache-action@v0.0.9
+      - uses: kunobi-ninja/kache-action@v1
       - uses: dtolnay/rust-toolchain@stable
       - uses: cargo-bins/cargo-binstall@main
         env:
@@ -34,7 +30,16 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
       - run: cargo nextest run --all-features --no-tests pass && cargo test --doc && cargo check --examples
       - run: cargo check --no-default-features --examples
-      - run: cargo clippy --all-features --all-targets -- -D warnings
+      # Clippy runs on nightly, matching the local gate: stable's clippy
+      # moves between toolchain releases (the 1.100 manual_is_multiple_of
+      # wave broke CI while every local nightly gate was green), and new
+      # warn-by-default lints on a moving stable make CI red for code the
+      # local gates consider clean. MSRV concerns stay covered by the
+      # stable-toolchain build steps above.
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: clippy
+      - run: cargo +nightly clippy --all-features --all-targets -- -D warnings
 
   miri:
     name: miri (perf/verify/miri.sh)

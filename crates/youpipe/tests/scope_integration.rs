@@ -89,7 +89,7 @@ fn test_scope_shared_lookup_across_pipelines() {
     let (hits, sum) = youpipe::scope(|s| {
         let hits: usize = s
             .pipe(0..table.len())
-            .map(|i: usize| usize::from(table[i] % 2 == 0))
+            .map(|i: usize| usize::from(table[i].is_multiple_of(2)))
             .collect()
             .into_iter()
             .sum();
@@ -489,7 +489,7 @@ fn test_scope_reduce_and_fold_borrow() {
 #[test]
 fn test_pipe_ref_filter_wtc_output_matches() {
     let data: Vec<usize> = (0..900usize).map(|i| i.wrapping_mul(7)).collect();
-    let keep = |i: &&usize| **i % 3 != 0;
+    let keep = |i: &&usize| !(**i).is_multiple_of(3);
 
     // 0.46 KiB of input slots / 7 KB of survivors: below the parallel gate,
     // the in-place sequential sweep runs.
@@ -550,7 +550,8 @@ fn test_pipe_ref_filter_wtc_panic_drop_accounting() {
         let nc = Arc::new(AtomicUsize::new(0));
 
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let pipeline = || youpipe::pipe_ref(&data).filter(|i: &&usize| **i % 3 != 0);
+            let pipeline =
+                || youpipe::pipe_ref(&data).filter(|i: &&usize| !(**i).is_multiple_of(3));
             // miri: one available CPU would take the serial fallback and
             // never run the wtc tree.
             #[cfg(miri)]

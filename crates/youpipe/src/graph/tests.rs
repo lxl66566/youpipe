@@ -317,7 +317,7 @@ fn expand_node_multiplies_and_filters() {
     let mut g = graph();
     let src = g.source("src", 0..n);
     let expand = g.node_expand("expand", |x: u64, out: &mut Vec<u64>| {
-        if x % 2 == 0 {
+        if x.is_multiple_of(2) {
             out.push(x);
             out.push(x * 2);
         }
@@ -1300,7 +1300,7 @@ fn expand_broadcast_clones_every_expanded_item() {
     let mut g = graph();
     let src = g.source("src", 0..n);
     let expand = g.node_expand_broadcast("expand", |x: u64, out: &mut Vec<u64>| {
-        if x % 2 == 0 {
+        if x.is_multiple_of(2) {
             out.push(x);
             out.push(x * 2);
         }

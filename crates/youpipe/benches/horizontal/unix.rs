@@ -145,7 +145,7 @@ fn cpu_work(x: u64, iters: u32) -> u64 {
 /// ≥ tokio's coarse-timer granularity (~1 ms) so the bench measures async
 /// concurrency, not timer overhead (same distribution as `io_async.rs`).
 fn io_latency(i: usize) -> Duration {
-    if i % 10 == 0 {
+    if i.is_multiple_of(10) {
         Duration::from_millis(8)
     } else {
         Duration::from_millis(1)

@@ -99,7 +99,7 @@ fn sharded_terminal_semantics() {
         .with_cancel(inert_cancel())
         .ordered()
         .expand_emit(|x: u64, out: &mut Vec<u64>| {
-            if x % 3 != 0 {
+            if !x.is_multiple_of(3) {
                 out.push(x);
                 out.push(x.wrapping_mul(7).wrapping_add(1));
             }

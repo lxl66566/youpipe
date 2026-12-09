@@ -37,7 +37,7 @@ fn test_range_filter_gen_wtc_matches_and_panic_accounting() {
     } else {
         20_000
     };
-    let keep = |i: &usize| i % 3 != 0;
+    let keep = |i: &usize| !i.is_multiple_of(3);
 
     // Correctness: the compacted output matches the sequential filter.
     let out: Vec<usize> = pipe_range(1_000..1_000 + n)

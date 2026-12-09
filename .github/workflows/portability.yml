@@ -7,10 +7,13 @@ on:
 
 jobs:
   portability:
+    # Windows compiles only: the test suite is full of timing-sensitive
+    # scheduler/spin tests that false-red on the noisy 4-core hosted
+    # runner, and `--all-features` is off the table anyway (hotpath-cpu
+    # compile_error!s on non-macOS/Linux), so a default-features test run
+    # would guard a config no other leg exercises.
     # macos-latest is arm64: exercises the non-Linux affinity fallback path
     # (youpipe-sys) and real weak-memory ordering that x86's TSO hides.
-    # Windows compiles only: hotpath-cpu compile_error!s on non-macOS/Linux,
-    # so --all-features stays on the macOS leg.
     name: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
@@ -21,16 +24,13 @@ jobs:
           - os: macos-latest
             tests: true
             cmd: cargo nextest run --all-features --no-tests pass && cargo test --doc && cargo check --examples
+          # Compile check only (rationale in the job-level comment above).
           - os: windows-latest
             cmd: cargo check --all-targets
     runs-on: ${{ matrix.os }}
-    env:
-      SCCACHE_GHA_ENABLED: "true"
-      RUSTC_WRAPPER: "sccache"
     steps:
       - uses: actions/checkout@v6
-      - name: Setup sccache-cache
-        uses: mozilla-actions/sccache-action@v0.0.11
+      - uses: kunobi-ninja/kache-action@v1
       - uses: dtolnay/rust-toolchain@stable
       - uses: cargo-bins/cargo-binstall@main
         if: matrix.tests

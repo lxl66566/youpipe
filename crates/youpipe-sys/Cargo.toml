@@ -10,14 +10,7 @@ keywords               = ["cache-padding", "concurrency", "loom", "miri"]
 categories             = ["concurrency"]
 
 [dependencies]
-# Held on the 0.12 line: 0.13's early-release unlock plus the removal of
-# eventual fairness (TOKEN_HANDOFF) widens the barging window on every wake,
-# and the 0.11.0 release A/B measured confirmed regressions on the pool's
-# park/unpark paths (sync_fuse cancel/fence pairs up to +246 %) that the
-# pin-back control erased. Revisit when upstream grows an anti-convoy knob;
-# the attribution and mechanism records live in dev/benchmarks/attribution.md
-# ("v0.10.0 -> v0.11.0 release regression check").
-parking_lot = "0.12"
+parking_lot = "0.13"
 
 [target."cfg(all(target_os = \"linux\", not(miri)))".dependencies]
 libc = { workspace = true }

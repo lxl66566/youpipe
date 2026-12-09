@@ -25,7 +25,7 @@ use youpipe::{FilterCollectMode, pipe_ref};
 #[test]
 fn test_pipe_ref_try_filter_wtc_output_matches() {
     let data: Vec<usize> = (0..900usize).map(|i| i.wrapping_mul(7)).collect();
-    let keep = |x: &usize| *x % 3 != 0;
+    let keep = |x: &usize| !(*x).is_multiple_of(3);
 
     // 0.5 KiB of survivors: below the parallel gate, the in-place sweep runs.
     for mode in [
@@ -110,7 +110,7 @@ fn assert_accounting(fail_at: usize, panics: bool) -> usize {
         let pipeline = || pipe_ref(&data).with_compute_workers(2);
         let out: Result<Vec<DropCounter>, &'static str> = pipeline()
             .with_filter_collect(FilterCollectMode::Wtc)
-            .filter(|x: &&usize| **x % 3 != 0)
+            .filter(|x: &&usize| !(**x).is_multiple_of(3))
             .try_map(|_: &usize| {
                 if calls.fetch_add(1, Ordering::Relaxed) == fail_at {
                     assert!(!panics, "boom");

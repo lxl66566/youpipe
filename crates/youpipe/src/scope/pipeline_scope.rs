@@ -1049,7 +1049,7 @@ mod tests {
         let total = scope(|s| {
             let lookup_hits: usize = s
                 .pipe(0..table.len())
-                .map(|i: usize| usize::from(table[i] % 2 == 0))
+                .map(|i: usize| usize::from(table[i].is_multiple_of(2)))
                 .collect()
                 .into_iter()
                 .sum();
@@ -1149,19 +1149,19 @@ mod tests {
         // Filter chain: count/min/max honour post-filter survivors.
         let evens = scope(|s| {
             s.pipe(table.iter().copied())
-                .filter(|v: &u64| v % 2 == 0)
+                .filter(|v: &u64| v.is_multiple_of(2))
                 .count()
         });
         assert_eq!(evens, 50);
         let min_even = scope(|s| {
             s.pipe(table.iter().copied())
-                .filter(|v: &u64| v % 2 == 0)
+                .filter(|v: &u64| v.is_multiple_of(2))
                 .min()
         });
         assert_eq!(min_even, Some(2));
         let sum_evens: u64 = scope(|s| {
             s.pipe(table.iter().copied())
-                .filter(|v: &u64| v % 2 == 0)
+                .filter(|v: &u64| v.is_multiple_of(2))
                 .sum()
         });
         assert_eq!(sum_evens, (2..=100).step_by(2).sum::<u64>());
