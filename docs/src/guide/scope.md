@@ -45,9 +45,16 @@ let r: Vec<usize> = scope(|s| {
 });
 ```
 
-Passing `&table` (any `&[T]`) to `s.pipe` makes items flow as `&T`: the only
+Passing `&table` (any `&[T]`) to `s.pipe` makes items flow as `&T`: the input
 allocation is one `Vec<&T>` of pointers, never a clone of `T`. Passing
-indices (`0..table.len()`) avoids even that.
+indices (`0..table.len()`) trades that for one `Vec<usize>` (8 B/item) and
+owned items. Either way the input buffer is filled on the calling thread
+before the parallel phase — the same materialization `pipe(0..n)` pays and the
+reason `pipe_range` exists for the owned engine (56–70 % of an owned
+range-input call at 1M/4M items, see [sync-fused](../dev/benchmarks/sync-fused.md)
+input materialization). The scoped engine has no generated-index entry point
+yet; on a slice, `pipe_ref` is the zero-input-allocation form (it reads the
+slice in place).
 
 ## Fallible and side-effect variants
 

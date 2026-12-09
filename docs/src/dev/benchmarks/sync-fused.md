@@ -137,7 +137,7 @@ The single-stage-pass variant: each leaf runs the chain exactly once and writes 
 | 100K keep 50 % | 80.9 µs | 49.1 µs | 55.9 µs | **−30.9 % (25/25)** |
 | 100K keep 90 % | 107.1 µs | 54.3 µs | 66.9 µs | **−37.5 % (25/25)** |
 
-wtc wins or ties everywhere except mid/high-selectivity 10K, keep90 +25 % stable: there the survivor payload (72 KB @ keep90) sits under the 256 KB parallel-compaction threshold and the driver-sequential sweep pays cross-core transfers for cache lines the workers just wrote. At 1K the payload is too small for that to matter, and at ≥ 100K the parallel wave amortizes it. ctp keeps the ≥ 100K mid/high-selectivity crown (−10…−23 % vs wtc: exact-size buffer, no compaction pass) and loses everywhere else.
+wtc wins or ties everywhere except mid/high-selectivity 10K, keep90 +25 % stable: there the survivor payload (72 KB @ keep90) sits under the 256 KB parallel-compaction threshold and the driver-sequential sweep pays cross-core transfers for cache lines the workers just wrote. At 1K the payload is too small for that to matter, and at ≥ 100K the parallel wave amortizes it. ctp keeps the ≥ 100K mid/high-selectivity crown (−10…−23 % vs wtc: exact-size buffer, no compaction pass) and loses everywhere else. Both by-ref variants have panic drop-accounting tests (every survivor the stage pass wrote drops exactly once): `scope_integration.rs` (`test_pipe_ref_filter_wtc_output_matches` covers both compaction regimes, `test_pipe_ref_filter_wtc_panic_drop_accounting` the meta walk) and `filter_collect_panic.rs` (ctp place pass).
 
 ### Owned port (todo #42): wtc for owned and owned-try filter collects, opt-in
 

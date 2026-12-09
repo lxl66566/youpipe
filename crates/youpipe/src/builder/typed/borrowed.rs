@@ -89,6 +89,7 @@ where
 /// stack-local data without [`scope`](crate::scope()) — soundness rests on the
 /// terminal blocking until every worker finishes (same invariant as
 /// [`ScopedPipe`](crate::ScopedPipe)).
+#[must_use = "a lazy pipeline: nothing runs until a terminal call"]
 pub struct PipeRef<'a, S, T, O> {
     items: &'a [T],
     stages: S,
@@ -107,7 +108,6 @@ impl<'a, S, T, O> PipeRef<'a, S, T, O> {
     ///
     /// Only `.collect()` chains that contain a filter stage consult this;
     /// output is identical across modes.
-    #[must_use]
     pub fn with_filter_collect(mut self, mode: FilterCollectMode) -> Self {
         self.exec.config.filter_collect = mode;
         self
@@ -368,6 +368,7 @@ where
 /// closure bounds.
 ///
 /// The error type `E` must be `'static` (see [`PipeRef::try_map`]).
+#[must_use = "a lazy pipeline: nothing runs until a terminal call"]
 pub struct TryPipeRef<'a, S, T, O, E = std::convert::Infallible> {
     items: &'a [T],
     stages: S,

@@ -471,3 +471,113 @@ fn test_scope_reduce_and_fold_borrow() {
     });
     assert_eq!(r, Ok((1..=100u64).map(|x| x % 10).sum::<u64>()));
 }
+
+// ── `pipe_ref` write-then-compact filter collect ──
+//
+// `FilterCollectMode::Wtc` is the by-ref default at or above 100K items
+// (`FILTER_COLLECT_AUTO_WTC_MIN_N`): one stage pass writes survivors
+// leaf-contiguously into an n-slot buffer, then `wtc_compact` moves every
+// segment down. Unlike the merge tree, the survivors live in one shared
+// buffer, so a panic must be dropped exactly once by the driver's meta walk.
+// The owned twin's accounting test is `tests/range_filter_wtc_panic.rs`; the
+// borrowed tree has its own driver (`halt_unwinding` + `WtcLeafMeta` walk).
+
+/// Both compaction regimes — the driver-sequential in-place sweep and the
+/// parallel wave into a separate survivor-sized buffer
+/// (`WTC_PARALLEL_COMPACT_MIN_BYTES` = 256 KiB) — must reproduce the
+/// sequential chain and leave the borrowed input untouched.
+#[test]
+fn test_pipe_ref_filter_wtc_output_matches() {
+    let data: Vec<usize> = (0..900usize).map(|i| i.wrapping_mul(7)).collect();
+    let keep = |i: &&usize| **i % 3 != 0;
+
+    // 0.46 KiB of input slots / 7 KB of survivors: below the parallel gate,
+    // the in-place sequential sweep runs.
+    let narrow: Vec<usize> = youpipe::pipe_ref(&data)
+        .with_filter_collect(youpipe::FilterCollectMode::Wtc)
+        .filter(keep)
+        .map(|x: &usize| *x)
+        .collect();
+    let want: Vec<usize> = data.iter().filter(|i| **i % 3 != 0).copied().collect();
+    assert_eq!(narrow, want);
+
+    // 512-byte payload × ~600 survivors = ~300 KB: the parallel copy wave
+    // runs into a separate exactly-sized destination buffer.
+    let wide: Vec<[u64; 64]> = youpipe::pipe_ref(&data)
+        .with_filter_collect(youpipe::FilterCollectMode::Wtc)
+        .filter(keep)
+        .map(|x: &usize| [*x as u64; 64])
+        .collect();
+    let want: Vec<[u64; 64]> = data
+        .iter()
+        .filter(|i| **i % 3 != 0)
+        .map(|&x| [x as u64; 64])
+        .collect();
+    assert_eq!(wide, want);
+
+    assert_eq!(
+        data,
+        (0..900usize).map(|i| i.wrapping_mul(7)).collect::<Vec<_>>()
+    );
+}
+
+/// Panic drop accounting: every survivor the stage pass wrote must drop
+/// exactly once when a later leaf panics — the driver's meta walk drops the
+/// completed leaves' segments, the panicking leaf's own guard drops its
+/// written prefix.
+#[test]
+fn test_pipe_ref_filter_wtc_panic_drop_accounting() {
+    struct DropCounter {
+        drops: Arc<AtomicUsize>,
+    }
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let n: usize = if cfg!(miri) {
+        500
+    } else {
+        20_000
+    };
+    let data: Vec<usize> = (0..n).collect();
+
+    for panic_call in [0, n / 5, n / 2] {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let constructed = Arc::new(AtomicUsize::new(0));
+        let (d, c) = (drops.clone(), constructed.clone());
+        let nc = Arc::new(AtomicUsize::new(0));
+
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let pipeline = || youpipe::pipe_ref(&data).filter(|i: &&usize| **i % 3 != 0);
+            // miri: one available CPU would take the serial fallback and
+            // never run the wtc tree.
+            #[cfg(miri)]
+            let pipeline = || pipeline().with_compute_workers(2);
+            let out: Vec<DropCounter> = pipeline()
+                .with_filter_collect(youpipe::FilterCollectMode::Wtc)
+                .map(move |_: &usize| {
+                    let nth = nc.fetch_add(1, Ordering::Relaxed);
+                    assert!(nth != panic_call, "boom");
+                    c.fetch_add(1, Ordering::Relaxed);
+                    DropCounter { drops: d.clone() }
+                })
+                .collect();
+            // Unreachable when the panic fired; otherwise `out`'s drop keeps
+            // the accounting below valid.
+            drop(out);
+        }));
+        assert!(
+            r.is_err(),
+            "a construction index below the survivor count is always reached"
+        );
+        assert_eq!(
+            drops.load(Ordering::Relaxed),
+            constructed.load(Ordering::Relaxed),
+            "every constructed output must be dropped exactly once (no leak, no double drop) \
+             [panic at call {panic_call}]"
+        );
+    }
+    assert_eq!(data, (0..n).collect::<Vec<_>>(), "borrowed input untouched");
+}

@@ -48,11 +48,12 @@ impl<'env> PipelineScope<'env> {
     /// iterator's item type.
     ///
     /// **Borrowing a slice without cloning.** Passing `&[T]` (or `&Vec<T>`)
-    /// yields `ScopedPipe<'env, _, &'env T, &'env T>`: items enter the
-    /// pipeline as shared references, so chained closures read each item
-    /// without owning or cloning it. The only allocation is one `Vec<&T>` of
-    /// `n` pointers — the youpipe counterpart of rayon's `slice.par_iter()`,
-    /// and much cheaper than cloning `T` for non-`Copy` types like `PathBuf`.
+    /// yields `ScopedPipe<'env, _, &'a T, &'a T>` (`'a` is the slice borrow,
+    /// not `'env`): items enter the pipeline as shared references, so chained
+    /// closures read each item without owning or cloning it. The input
+    /// allocation is one `Vec<&T>` of `n` pointers — the youpipe counterpart
+    /// of rayon's `slice.par_iter()`, and much cheaper than cloning `T` for
+    /// non-`Copy` types like `PathBuf`.
     ///
     /// ```rust
     /// # use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
@@ -72,10 +73,14 @@ impl<'env> PipelineScope<'env> {
     /// );
     /// ```
     ///
-    /// For zero input allocation, pass indices instead:
-    /// `s.pipe(0..slice.len()).for_each(|i: usize| f(&slice[i]))` — only one
-    /// `Vec<usize>` (8 bytes/item) and no `T` clone.
-    #[must_use]
+    /// To drop the `Vec<&T>` (and any `T` clone) while keeping owned items,
+    /// pass indices instead: `s.pipe(0..slice.len()).for_each(|i: usize|
+    /// f(&slice[i]))` materializes one `Vec<usize>` (8 bytes/item). Either
+    /// form fills that input buffer on the calling thread before the parallel
+    /// phase starts, exactly like [`pipe`](crate::pipe): 56–70 % of an owned
+    /// range-input call at 1M/4M items (docs/src/dev/benchmarks/sync-fused.md,
+    /// input materialization). `pipe_range`'s generated-index form has no
+    /// scoped/borrowed twin.
     pub fn pipe<I, It>(&self, items: It) -> ScopedPipe<'env, Identity, I, I>
     where
         It: IntoIterator<Item = I>,
@@ -108,6 +113,7 @@ impl<'env> PipelineScope<'env> {
 /// - fuses `.map`/`.filter` at compile time (lazy chain),
 /// - drives `.collect()` through the same recursive work-stealing `par_index_collect` core as the
 ///   top-level [`crate::Pipe`].
+#[must_use = "a lazy pipeline: nothing runs until a terminal call"]
 pub struct ScopedPipe<'env, S, I, O> {
     items: Vec<I>,
     stages: S,
@@ -252,6 +258,7 @@ impl<'env, S, I, O> ScopedPipe<'env, S, I, O> {
 /// type. In practice fallible closures borrow *inputs* while errors are owned
 /// (`&'static str`, `anyhow::Error`, domain enums), so this is rarely a
 /// constraint.
+#[must_use = "a lazy pipeline: nothing runs until a terminal call"]
 pub struct ScopedTryPipe<'env, S, I, O, E = std::convert::Infallible> {
     items: Vec<I>,
     stages: S,
