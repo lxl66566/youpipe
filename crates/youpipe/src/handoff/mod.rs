@@ -132,6 +132,23 @@ pub(crate) fn ring_recycle_enabled() -> bool {
     *RING_CACHE.get_or_init(|| knob::bool_knob("YOUPIPE_RING_CACHE", false))
 }
 
+// `YOUPIPE_GRAPH_RING_CACHE` (default ON) is the graph engine's own scope
+// for the cache above. A graph run builds 3 edge rings (`chain` shape); the
+// assembly-only ids read the reuse at −4.3 % on `assembly_empty_graph/0`
+// (fresh-process draw −5.7 %; benchmarks/graph.md "Per-run graph ring
+// recycling: landed"), while the stream spawn walk's ~35 rings per run keep
+// the falsified default-off global knob (its per-run mass turns the cache's
+// mutex + key scan into a regression). `YOUPIPE_RING_CACHE=1` still enables
+// recycling everywhere. Trade shared with the global knob: a cancelled run's
+// leftover items defer their drops to the next same-key construction or an
+// eviction (ring_cache module docs).
+static GRAPH_RING_CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+pub(crate) fn graph_ring_recycle_enabled() -> bool {
+    ring_recycle_enabled()
+        || *GRAPH_RING_CACHE.get_or_init(|| knob::bool_knob("YOUPIPE_GRAPH_RING_CACHE", true))
+}
+
 // `YOUPIPE_SHARD_DEPTH` (todo #48) floors the sync sharded terminal's
 // per-shard capacity at the collector's batch claim cap
 // (`YOUPIPE_BATCH_RECV`'s cap): the budget split

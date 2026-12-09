@@ -288,9 +288,10 @@ constructions per `with_fence` run (feeder + mid rings + 32 terminal
 shards). Net: a small real regression on the stream shapes it targeted,
 noise on the graph side. The knob stays default-off (the A/B vehicle
 and the fork's reset surface are kept — both miri-clean); the @1K
-assembly residual remains owned by per-job pool submission
-(re-attributed 2026-12-09, see "Per-run job dispatch attribution"
-below).
+assembly residual's ring member was later re-gated and landed for the
+graph scope alone ("Per-run graph ring recycling: landed" below), the
+remainder stays owned by per-job pool submission (re-attributed
+2026-12-09, see "Per-run job dispatch attribution" below).
 
 ## Async claim batch scoped off the graph fan-in (2026-11-16)
 
@@ -362,3 +363,184 @@ Measured with it (2026-12-09): the todo item's single-walk `AsyncFanIn::poll_cla
 The @1K rows are the fixed lazy-runtime-build cells (12–69 % spreads, one draw each); session A's `fanin_cheap_graph/100000` control flipped into that id's documented bimodal slow mode (+34 % on 4 pairs) and session B re-read it at −0.28 %, which is why session B carries the control row.
 
 Attribution of the absent effect (hotpath, `hotpath-profile graph-fanin8-async 100000 5` — the 8-source twin added next to the existing `graph-fanin-async` scenario, one process per scenario): `AsyncReceiver::try_recv` 6.10 M calls = **1.53/item before, 5.94 M = 1.49/item after**; the n=2 control reads 1.05/item and the n=1 `graph-chain-async` 1.00/item. The removed pre-pass was therefore worth **0.04 calls/item** (≈0.4 ns at the probe's 10 ns p50, ~0.2 % of a 255 ns/item row): it returns at the first ready input, so only an all-empty poll duplicates the full walk, and park episodes per admitted item do not grow with the fan-in depth. The remaining 0.5 calls/item over the n=1 control belong to the refill round (`try_claim`), which the refactor keeps. Numbers, mechanism and the reopen condition in [dead-ends.md](../dead-ends.md).
+
+## Assembly-only ids (2026-12-09)
+
+`graph_shapes` gained `assembly_empty_graph/0` and `assembly_one_graph/1`: the `chain_cpu` topology (source → cpu → cpu → sink, 4 nodes / 3 edges / 32 pool jobs) driven with zero and with one source item, one registration each. There is no size axis — the measured body IS the per-run assembly: plan validation + topological walk, the three edge rings, the spawn dispatch of all 32 jobs, and the drain gate. Every graph id before this mixed that per-run mass into a 130–460 µs per-item row, so a lever's share could only be read off a wider row or through a temporary `Instant` probe inside `run_graph` (both attribution studies did the latter, and removed it afterwards).
+
+The empty source still spawns every worker: the source feeder's job and both node worker batches are dispatched during the walk, before any of them runs, and no stage short-circuits on an empty iterator — the 32 pool jobs are the measured cost. `assembly_one` minus `assembly_empty` is one item's transit through the assembled pipeline.
+
+| id | time/iter (fresh draws) |
+| --- | --- |
+| `assembly_empty_graph/0` | 44.6 / 45.6 µs |
+| `assembly_one_graph/1` | 44.5 / 46.8 µs |
+
+The 1-item transit sits inside the row's spread: the assembly is the run. The @1K chain row (127–130 µs) therefore carries ~35 % per-run assembly, and this row's own spread (1–2 % ≈ 0.5–1 µs) is one to two orders tighter than the 130–460 µs rows the standing per-run levers (per-run ring construction, per-worker sender/receiver set builds, the `push_n` submit share) were last gated on. The first re-read against it (per-run ring construction) landed, see "Per-run graph ring recycling: landed" below.
+
+## Per-run assembly attribution on the assembly-only caliber (2026-12-09)
+
+The assembly-only ids were re-attributed phase-by-phase with a temporary `Instant` probe (env-gated, removed after the study; 512-run windows on `assembly_empty_graph/0`, `taskset -c 1-31`, ns/run):
+
+| run phase | per run | share | note |
+| --------- | -------- | ----- | ---- |
+| builder registration (`graph()` + 4 node + 3 edge calls) | 1.03 µs | 2.4 % | 4 name `Arc<str>` builds, 4 `Box`ed spawn steps, 3 `Box`ed connectors |
+| `validate_and_order` + uncollected-sink scan | 0.57 µs | 1.3 % | name + edge-pair `HashSet`s, adjacency `Vec<Vec>`, Kahn `VecDeque` |
+| `resolve_budget` + pool admission | 0.50 µs | 1.2 % | `admit`'s lease CAS + per-node worker split |
+| spawner/`total_workers`/`GraphCore` build | 0.05 µs | 0.1 % | three `Arc` builds, no async backend in this shape |
+| out-edge bundling + topo reorder | 0.63 µs | 1.5 % | `buffer_pins`/`kinds`/`pos`/`slots`/`ordered` (5 `Vec`s) |
+| edge-channel creation (3 rings) | 5.1 µs | 12 % | 1.7 µs/ring **after** ring recycling |
+| spawn walk incl. pool submission | 15.4 µs | 36 % | per-worker `FanIn`/`Delivery`/cancel builds are 0.7 µs of it |
+| — of which `submit_batch` (4 batches) | 14.7 µs | 34 % | 1 source + 15 + 15 + 1 jobs, one injector `push_n` + wake scan each; split below: `push_n` 12.9, wake scan 2.05 |
+| drain gate `done.wait()` | 18.3 µs | 43 % | |
+| — outstanding-jobs tail (walk end → last completion) | 14.7 µs | 34 % | the 32 jobs' wake-and-run latency |
+| — waiter wake (last completion → return) | 3.6 µs | 8.5 % | `notify_all` → the caller's futex wake + re-lock |
+| total `run_graph` | 41.3 µs | | the bench row reads 42.4 µs incl. the builder registration above |
+
+Consequences for what is reachable from `graph/`:
+
+- **78 % of the row is pool wake mechanism**: the injector's per-batch `push_n` + wake scan (`Sleep::new_injected_jobs`, inside the 14.7 µs submit; the scan itself is 2.05 µs, see the next section) plus the drain's outstanding-jobs tail. The empty source makes the tail a pure wake cascade — the feeder's job closes its sender, then each of the three hops' parked workers must be woken to see the closed ring (feeder → node `a` → node `b` → sink), ~5 µs per hop. Both members sit in `executor/compute` / the data-plane channel close path, not in the graph walk. The tail's split (later study, "Drain tail: the close cascade is not the tail" below) drops the cascade reading: the hops' closes land during the walk and cost ~1–3 µs, while the tail is the last batches' own dispatch→start latency plus the waiter wake.
+- **12 % is ring initialization**: the recycling lever already took the constructor's share; what is left is `try_reset`'s per-slot stamp and waker-registry re-init on 3 × 256-slot rings.
+- **Graph-owned mass is ~3.4 µs (8 %)**: builder registration 1.0, validate+bundle 1.2, closure builds 0.7, budget 0.5. No member of that set carries 2 % of the row on its own, and the @1K integration rows (125 µs, 4–6 % spread) cannot resolve a share below ~2.5 µs.
+- **The one graph-owned member above the floor is the drain waiter's wake (3.6 µs, 8.5 % of the row)**; its lever was implemented and falsified, see [dead-ends.md](../dead-ends.md) "Drain-gate pre-park poll".
+
+## `submit_batch`'s injector split: `push_n` carries 86 % (2026-12-09)
+
+The assembly-only pair's 14.7 µs `submit_batch` share (item 1 of todograph `graph-run-pool-wake`) was split with a temporary `Instant` probe inside `Registry::inject_batch` (env-gated, removed after the study; per-batch-size buckets, cumulative counters flushed every 4096 calls, `taskset -c 1-31`, the assembly pair's own iteration loop as the caliber; the three `Instant::now` calls plus the probe's bookkeeping inflate each recorded span by a few tens of ns, ≈0.3 µs/run of the measured total ≈2 %):
+
+| batch | `push_n` | wake scan (`new_injected_jobs`) | sleepers woken |
+| ----- | -------- | ------------------------------- | -------------- |
+| 1 job (source, sink) | 1.69 µs | 0.31 µs | 0.07 |
+| 15 jobs (the two node batches) | 4.75 µs | 0.72 µs | 0.20 |
+
+Per `chain` run: `push_n` **12.9 µs (86 %)**, wake scan **2.05 µs (14 %)**, total 14.9 µs — the table above's 14.7 µs to 1.2 %. `push_n` is not per-slot linear: a 1-job batch already pays 1.7 µs, so ~1.5 µs is per-call (segment reservation and block install on the injector tail plus the cache-line hand-off to the probing workers — where the single-store-publish falsification located the mass) and ~0.2 µs/slot.
+
+Both wake-side levers the item named close on this attribution, nothing landed:
+
+- **Skipping already-running workers in the scan**: `SleepMask` holds parked bits only, and this caliber finds 0.13 sleepers per batch (0.5 per run) — the back-to-back bench loop keeps the pool out of `condvar.wait`, so the 0.3–0.7 µs per call is the poster-side protocol floor (`fence(SeqCst)` plus the packed-counter `SeqCst` RMW), not the mask walk. Dropping that fence pair is the closed 2026-10-20 falsification (no-lost-wake rests on exactly it).
+- **Per-run wake coalescing at the injector**: at most 3 of the 4 notifications can merge, ≤1.5 µs of a 42 µs row, and every merge holds a node batch's workers back past the next node's assembly — the execution-overlap loss that falsified cross-node batching (2026-11-05).
+
+The row's submit mass is therefore `push_n`'s per-batch publish, unreachable from the graph side (already per-node batched; the fork's single-store publish is falsified, `13bd6b4` + todograph `injector-batch-publish`). Caliber caveat: the bench loop runs the pair back to back, so the pool never reaches `condvar.wait` and the split measures the poster-side protocol floor; a cold run pays real futex wake-ups per batch, which then land in the outstanding-jobs tail. The relative order stands either way: every woken worker also costs one `push_n`'d job.
+
+## Per-run graph ring recycling: landed default-on (2026-12-09)
+
+`YOUPIPE_GRAPH_RING_CACHE` re-opens the falsified ring cache (above) for the graph engine only (`handoff::graph_ring_recycle_enabled`, default on; `YOUPIPE_RING_CACHE=1` still enables it everywhere, the global scope stays default-off for the stream spawn walk's ~35 rings per run). The graph faces are the cache's target shape: a `chain` run constructs 3 edge rings (~1.4 µs each, "Per-run assembly attribution") and no per-item row hides that mass. The reuse returns ~0.6 µs/ring, not the whole constructor cost — `try_reset` pays the per-slot stamp and registry re-initialization too, exactly the falsified finding above — so the run reads −4.3 % instead of −10 %.
+
+A/B (replay interleave of the SAME binary — parent `YOUPIPE_GRAPH_RING_CACHE=0`, `--worker-env YOUPIPE_GRAPH_RING_CACHE=1`, `--track-env YOUPIPE_GRAPH_RING_CACHE`; `taskset -c 1-31`, `--precision 2 --min-samples 32 --max-time 20s --confirm-draws 1`, 32 pairs, fresh-process confirmation draws):
+
+| id | time/iter | Δ | verdict |
+| --- | --------- | --- | ------- |
+| `assembly_empty_graph/0` | 45.37 µs | **−4.33 % [±1.46]** (confirm draw −5.68 %) | improved |
+| `assembly_one_graph/1` | 48.33 µs | −4.57 % [±1.16] (confirm draw +0.26 %) | unconfirmed (that row's ±2 µs jitter is one item's whole transit) |
+| `chain_cheap/1000/graph` | 124.51 µs | −1.59 % | improved |
+| `chain_cpu/1000/graph` | 124.33 µs | −4.27 % | unconfirmed |
+| `diamond_{cpu,cheap}_graph/1000`, `fanin_cheap_graph/1000`, `fanout_async_cpu_graph/1000` | 138–437 µs | −2.50…−1.00 | improved / inconclusive (cap) |
+| the chain `ab_pair` rows @1K | — | −11.93 % / −6.65 % | improved, but the knob-identical stream arms drifted +0.9…+1.6 % between the two runs, so most of that pair gain is the drift, not the graph arm |
+| every `@100K` cell | — | −5.08…+2.23 | inconclusive (cap) / unchanged |
+
+The @100K cells cannot resolve this lever by mechanism: ~2 µs of per-run reuse against an 8.7–208 ms row is ≤0.03 %, far under both the family's spread and the harness's noise band. The one positive lean, `fanin_cheap_graph/100000` +2.23 % (CI excludes 0, inconclusive/cap), is that id's documented bimodal cell (the same shape's @1K twin reads −2.34 %), not the cache. The @1K graph arms lean −1.0…−4.3 % against a +0.9…+1.6 % session bias read on the knob-identical stream arms — no regression beyond that floor; the async @1K cells (the lazy-runtime-build rows with 12–69 % spreads) stay inconclusive, `fanin_async8_cpu_graph/1000`'s +14.2 % included.
+
+Observable trade (shared with the global knob, `ring_cache.rs` module docs): a cancelled run's leftover items stay inside the parked ring until the next same-key construction or an eviction, i.e. their drops can be deferred past run end. Bounded by the cache budgets (≤48 entries, ≤64 KiB per ring, ≤2 MiB total); normal EOF runs drain every ring, so nothing defers.
+
+The remaining per-run assembly is the pool's dispatch and wake mechanism on both sides of the drain (the injector's per-batch `push_n` — 12.9 µs, 86 % of the submit's 14.9 µs, the wake scan only 2.05 µs — and the close cascade's job wake tail) plus the rings' `try_reset` residue, all outside `graph/`; the phase split is in "Per-run assembly attribution on the assembly-only caliber" and "`submit_batch`'s injector split" above.
+
+## Edge-ring capacity shape scan: falsified (2026-12-09)
+
+Item 3 of todograph `graph-run-pool-wake`: the assembly pair's 5.1 µs of edge-channel creation (3 × 256-slot rings) is the one per-run member a graph-side policy can reach, since capacity resolution is the only graph-owned input to it — `buffer_size` (default 256) is a user-visible default shared with the stream engine, and every unpinned graph edge takes it through the stream floor `max(buffer_size, producers × 4)`.
+
+Method: a temporary env probe (`YOUPIPE_GRAPH_EDGE_CAP`, removed with the study) clamped the unpinned edge capacity *after* that floor in `graph/exec.rs`'s bundling loop, so the scan also walks below the 15-worker edges' 60-slot floor; per-node `NodeOptions::buffer` pins stayed untouched. Same-binary tourbillon replay interleave, release `codegen-units = 1`, `taskset -c 1-31`: base runs at 256 (parent env, `--track-env YOUPIPE_GRAPH_EDGE_CAP`, one per filter, fingerprint `4908744c`), then one comparison per capacity with `--compare 4908744c --worker-env YOUPIPE_GRAPH_EDGE_CAP=<cap>`, `--precision 2 --min-samples 32 --max-time 20s --confirm-draws 2 --no-ab`. Rows: the assembly pair, every `graph_shapes` graph cell at 1K and 100K, and the `chain_*` stream solo arms as drift controls. Δ % against 256 slots; `*` = the fresh-process confirmation draw agreed, unmarked = inconclusive or unconfirmed.
+
+| row | 8 | 16 | 32 | 64 | 512 | 1024 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `assembly_empty_graph/0` | −2.0* | −3.1* | −4.4* | −2.1 | +2.2 | −0.3 |
+| `chain_cpu/1000/graph` | +793.5* | +189.9* | +52.4* | +14.1* | −0.4 | −1.8 |
+| `chain_cpu/100000/graph` | +903.3 | +76.8* | +20.5* | +7.1* | −0.2 | +3.5 |
+| `diamond_cpu_graph/1000` | +187.4* | +72.7* | +38.5* | +15.8* | +0.5 | +0.1 |
+| `diamond_cpu_graph/100000` | +188.8* | +75.4* | +43.4* | +15.7* | −2.8 | +7.2 |
+| `fanin_cheap_graph/1000` | +331.6* | +301.0* | +149.0* | +37.2* | +1.5 | −11.8 |
+| `fanin_cheap_graph/100000` | +297.6 | +300.4 | +157.7 | −1.1 | +0.1 | +5.7 |
+| `fanin_async_cheap_graph/1000` | +92.2* | +61.0* | +54.6* | +33.5* | −7.6 | −4.9* |
+| `fanin_async_cheap_graph/100000` | +111.5 | +104.5 | +86.7 | +29.9 | −7.4 | −11.6 |
+| `fanout_async_cpu_graph/100000` | +168.7 | +168.3 | +140.0 | +112.5 | −4.6 | −6.5 |
+| `chain_async_cpu_graph/1000` | +93.6* | +55.0* | +36.5* | +18.3* | −1.1 | −3.7* |
+| `chain_async_cpu_graph/100000` | +490.7 | +279.0 | +188.1 | +117.5* | −2.9 | −5.0 |
+| `chain_cpu/1000/stream` (control) | −4.0 | +3.4 | +0.3 | +0.0 | −0.3 | −0.0 |
+
+Verdict: **no capacity policy lands, neither graph-side nor on the shared default.** Shrinking pays nothing that survives integration. The assembly pair returns 1.8 µs at 32 slots (−4.4 %, the probe's best point; −3.1 % at 16, −2.0 % at 8), while the integration cells move up at 64 slots by +7.1 % or more (`fanin_cheap_graph/100000`'s −1.1 % is that cell's documented bimodal mode at the noise floor), by +20…+55 % at 32 and up to +900 % at 8. The trade the item named (construction for backpressure/parking) is real but one-sided: a shallow ring multiplies producer parking, which costs hundreds of ns per item on the cheap shapes and is unrecoverable from a 1.8 µs per-run saving. Growing the rings is flat on the sync cells (−2.8…+7.2 %, mixed signs, all unconfirmed) and pays only on the async-fed cells (−3.4…−21.4 % @1K, −2.6…−11.6 % @100K), i.e. a throughput lever with its own gate rather than an assembly one, recorded as todograph `graph-async-edge-depth`. A floor-respecting variant of the probe (cap applied inside the floor, so the two 15-worker edges resolve `max(cap, 60)`) read −2.9 / −5.0 % on the assembly pair at 64 slots, so both forms agree.
+
+The construction mass is therefore not capacity-shaped to begin with: 1.8 µs for 672 removed slots (3 × 224) is ~2.7 ns per slot, the `try_reset` stamp loop, while the residue per ring is ~1.0 µs of cache lookup (mutex, `TypeId` + capacity key scan), endpoint rebuild and `try_reset`'s registry clears, which no capacity value reaches. The per-run member closes by attribution, not by a knob; reopening needs a fork-side reset that skips the per-slot re-stamp (the fork's `try_reset` is the boundary).
+
+Shared-default arm and stream scope: the same probe is graph-scoped by construction (the stream engine's factories never read it), and the `chain_*` stream arms above sit inside their 1K noise band (≤4.0 % unconfirmed) and at ≤0.7 % @100K. An explicit stream-side read of the shared default was not run: the 64- and 32-slot columns already price `buffer_size = 64/32` on the graph data plane, where a single-producer edge resolves the identical `max(buffer_size, producers × 4)`, and they lose 7…55 %; under the stream engine, edges with more than 16 producers would additionally floor at `producers × 4`, i.e. be deeper than the probed rings. `sharded_term/single_*` (comparison at the 32-slot probe) is the stream control that ran: the 10K midpoints read +0.12/−0.50/+0.03/−0.33/−6.07/−0.02 % (two unchanged verdicts, the other four inconclusive) and the 1K/100K cells swing ±25 % unconfirmed, the family's documented 100K resolution limit. `stream_pipeline/with_fence` needs a `tokio-runtime` rebuild and only guards arm (b), which the graph rows exclude above.
+
+## Async-fed edge rings: landed per node (2026-12-09)
+
+The scan above left one scope standing: an edge into an async node is drained at that node's in-flight admission bound (`io_concurrency`, default 128 → 31 drivers under the bench runtime), so a `buffer_size` ring parks producers far below the bound, while every sync-fed cell is flat. The landed rule is static on the topology (`graph/exec.rs` `unpinned_edge_capacity`): an async node carries a ring budget of 8 × its resolved in-flight bound (`ASYNC_FED_EDGE_DEPTH`), split across its in-edges — 1024 slots for one input, 512 at two, and the configured ring from eight inputs up, where the split drops to 128 and the stream floor `max(buffer_size, producers × 4)` takes over. Sync consumers keep their resolved value verbatim, explicit `NodeOptions::buffer` pins are untouched, and the shared `buffer_size` default stays 256 on both engines (the async→sync bridge and the stream engine's rings are outside this scope). No runtime feedback: the rule reads only the edge's consumer kind and in-degree, both already pinned by the builder.
+
+Per-edge scoping, landed first and reverted the same day: giving every in-edge the full budget (1024 slots) tripped the deep fan-in. The first gate ran against a build from before the async-runtime recycling (`cd90bef`), whose 1K async rows carry the per-run runtime build; rebasing onto main `6f54d32` and re-measuring (1K async rows are 0.2–1.6 ms now, not 2.5 ms) read `fanin_async8_{cheap,cpu}_graph/1000` **+38.30 / +38.52 %** (confirmed) while the 2-source fan-in (−31.16 / −40.66 %), `chain_async` (−19.55 / −15.55 %) and `fanout_async` (−14.64 / −11.23 %) improved. The deep fan-in pays 8 × the ring mass for no admission gain: the node's in-flight items drain all inputs together, so the budget belongs to the node.
+
+Protocol (per-node gate): cross-build tourbillon replay interleave (`--compare <fp>`, the stored main `6f54d32` build, fingerprint `3d0ac408`), `taskset -c 1-31`, base and candidate under identical flags (`--precision 2 --min-samples 32 --max-time 20s --no-ab --no-resume --confirm-draws 2`), filter `_graph/1000` (matches both size anchors, so the @100K cells are in the same file). Every graph id, candidate medians against the base run:
+
+| id | base | candidate | Δ | verdict |
+| --- | --- | --- | --- | --- |
+| `fanin_async_cheap_graph/1000` | 453.3 µs | 362.9 µs | **−19.52 %** | improved |
+| `fanin_async_cpu_graph/1000` | 444.6 µs | 366.8 µs | **−17.88 %** | improved |
+| `chain_async_cheap_graph/1000` | 245.5 µs | 208.1 µs | **−17.42 %** | improved |
+| `chain_async_cpu_graph/1000` | 242.1 µs | 209.3 µs | **−16.92 %** | improved |
+| `fanout_async_cheap_graph/1000` | 312.1 µs | 280.2 µs | **−14.09 %** | improved |
+| `fanout_async_cpu_graph/1000` | 317.8 µs | 277.6 µs | **−13.49 %** | improved |
+| `fanin_async8_cheap_graph/1000` | 1.676 ms | 1.968 ms | +14.74 % | inconclusive (row noise, see below) |
+| `fanin_async8_cpu_graph/1000` | 1.622 ms | 1.603 ms | +5.18 % | regressed verdict, draw skipped (row floor below) |
+| `fanin_async_cpu_graph/100000` | 51.26 ms | 50.84 ms | −2.31 % | improved |
+| `fanin_async_cheap_graph/100000` | 51.26 ms | 50.50 ms | −1.50 % | inconclusive |
+| `chain_async_cpu_graph/100000` | 18.26 ms | 17.08 ms | −4.08 % | improved |
+| `chain_async_cheap_graph/100000` | 18.62 ms | 17.95 ms | −4.77 % | inconclusive |
+| `fanout_async_cpu_graph/100000` | 24.97 ms | 24.67 ms | −3.56 % | improved |
+| `fanout_async_cheap_graph/100000` | 25.18 ms | 24.26 ms | −2.08 % | improved |
+| `fanin_async8_{cheap,cpu}_graph/100000` | 204.3 / 203.2 ms | 203.0 / 202.3 ms | +1.04 / +0.52 % | inconclusive (the split's floor: this shape keeps 256) |
+| `diamond_cheap_graph/{1000,100000}` | 0.144 / 10.91 ms | 0.141 / 10.43 ms | +0.65 / −0.74 % | unchanged / inconclusive |
+| `diamond_cpu_graph/{1000,100000}` | 0.145 / 10.42 ms | 0.147 / 10.49 ms | +0.25 / +0.32 % | unchanged / inconclusive |
+| `fanin_cheap_graph/{1000,100000}` | 0.420 ms / 40.49 ms | 0.416 / 39.77 ms | −1.13 / +0.60 % | inconclusive |
+
+The shallow async shapes carry the rule: −13.5…−19.5 % at 1K (all confirmed draws) and −1.5…−4.8 % at 100K, the sync graph cells stay inside their noise band, and the deep fan-in rows sit at their floor by construction — the per-edge version's −5.5 % @100K on `fanin_async8_*` is what the split gives back.
+
+The two deep 1K cells cannot resolve a ±20 % effect: the 8-source row carries 8 × the items of the 2-source one at a similar per-item cost and a bimodal tail (batch samples 2–16 ms), and a same-binary placebo — the landed binary replayed against its own stored run (`--compare fea8ee62`, 32 pairs, same flags) — reads **+23.19 %** (inconclusive) on `fanin_async8_cheap_graph/1000` and +4.59 % on the `cpu` twin. The rule's own contribution on those rows is priced by a temporary env probe (`YOUPIPE_GRAPH_ASYNC_DEPTH=0`, removed with the study; the shape resolves the identical 256 by construction): with the rule off, `chain_async_*` reads +22.6/+22.7 %, `fanin_async_*` +22.8/+24.9 % and `fanout_async_*` +13.2/+14.8 % slower at 1K (confirmed), and the deep fan-in twins +3.96 (inconclusive) / +9.83 % (unconfirmed). So the @1K deep-fan-in deltas above are the row's own floor, not a cost of the rule.
+
+Residual: the scan's larger gains (−7.4…−11.6 % on `fanin_async` at 1024, −4.6…−6.5 % on `fanout_async`) were measured with every edge clamped, i.e. the async→sync bridge rings included; the node→sink bridge stays 256 here, so its share is still uncollected. Reopening condition: widen the async→sync bridge edges under their own A/B, gated on `fanout_async_*` and the async `chain_*` sink side.
+
+## Drain tail: the close cascade is not the tail (2026-12-09)
+
+Item 2 of todograph `graph-run-pool-wake`: the phase table's 14.7 µs "outstanding-jobs tail" (walk end → last completion) was hypothesized to be the serial close cascade — the feeder's sender drops, then each hop's parked workers must be woken to observe the closed ring (feeder → `a` → `b` → sink), ~5 µs per hop. Measured with a temporary env-gated capture (`YOUPIPE_GRAPH_PROBE`, removed after the study): every pool job of a run stamped at dispatch (the spawn walk reaching its node), start (the worker body entering) and exit (the body returned, i.e. its output senders dropped), plus the run's walk-end, count-zero and caller-return stamps. One line per run; medians over 544 runs of the `assembly_empty_graph` body, `taskset -c 1-31`.
+
+Absolute stamps (median per run, µs):
+
+| run stamp | dispatch | start | exit |
+| --------- | -------- | ----- | ---- |
+| feeder job | 0.97 | 4.02 | 4.73 |
+| `a` batch (14 jobs) | 3.39 | 8.96 | 10.19 |
+| `b` batch (14 jobs) | 17.91 | 23.55 | 28.84 |
+| sink job | 23.62 | 26.34 | 38.51 |
+
+Per-run deltas (medians; a run is not the sum of its medians), walk end 24.69 µs:
+
+| delta | per run | reading |
+| ----- | ------- | ------- |
+| feeder exit → `a`'s first start | 3.12 | the feeder's close lands 20 µs before the walk ends |
+| per-hop exit ramp (p5→p95 of exits) | 3.71 (`a`) / 3.63 (`b`) | the crowd ramp, `a` and `b` |
+| `a`'s last exit → `b`'s first start | 11.67 | `b`'s batch is still being dispatched by the walk (start median 23.55) |
+| `b`'s last exit → sink exit | 0.31 | the sink's own wake is free; it decs and returns |
+| last completion → caller return | 3.78 | the drain waiter's wake (already falsified as a lever) |
+| walk end → count zero | 13.42 | reproduces the phase table's 14.7 µs |
+
+Batch submit → worker start (max dispatch stamp of the batch → its workers' first/last start):
+
+| batch | first start | last start |
+| ----- | ----------- | ---------- |
+| feeder job (1) | 2.98 | 2.98 |
+| `a` (14) | 1.91 | 8.15 |
+| `b` (14) | 0.53 | 3.29 |
+| sink job (1) | 2.62 | 2.62 |
+
+Verdict: **not a serial close cascade at the default worker count.** Most downstream workers never park at all: 79 % of node `a`'s and 64 % of node `b`'s jobs exit within 0.5 µs of starting (their first claim already found the ring closed), and the median park is 0.31 / 0.41 µs, so the three closes cost ~1–3 µs of the 42 µs row between them. The 13.4 µs tail is instead the last batches' own pool dispatch latency — every single-job batch pays 2.6–3.0 µs from submit to start, and the 14-job `b` batch's workers start 0.5–3.3 µs after its submit — plus the stitched EOF exits of the `b` batch (13 of its 14 jobs and the sink exit after the walk end) and the documented 3.8 µs waiter wake. The dispatch→start member is item 1's `push_n`/wake-scan-owned mass, and it is what the drain actually waits on.
+
+The serial chain price shows up only when the cascade is exposed. Control with `SyncStageOptions::workers(1)` on both nodes (4 jobs, 384 runs): walk end 4.65 µs, tail **7.17 µs**, every job exits after the walk end, median park 0.93 µs (`a`) / 1.54 µs (`b`), **0.21 µs** from one hop's close to the next hop's start, and 2.9–3.8 µs submit→start for each of the four single jobs — i.e. **1.0–1.8 µs per hop** of close propagation, one `Thread::park` release per hop, `RegistryMulti::close` popping and unparking every registered receiver under the registry mutex. At 14 workers per hop those releases ride the batch's own start stagger, which is the stall the "~5 µs per hop" statistic mistook for the cascade.
+
+No lever lands: the exposed chain member is crossfire's blocking-waker close path (per-thread `park` is design C, a fork edit outside this scope), the crowd ramp it was thought to be is not in the row, and the two members the tail does hold — the batch dispatch→start latency and the waiter wake — are the closed item 1 and the falsified drain-gate poll. Caliber caveat: this session's box carried co-tenant load (load average 16, `bees` + `kswapd`), so the per-run tail ranges p10 5.3 / p50 13.4 / p90 39.5 µs; the phase totals still reproduce the table (walk end 24.7 µs incl. probe overhead vs 23.3 µs of phases, tail 13.4 vs 14.7, waiter 3.8 vs 3.6), and the structural reads above are per-run deltas and p5/p95 spreads, not totals. Reopening condition: a close/wake path that releases a hop's parked peers in one syscall — nothing on the graph side shortens a `Thread::park` release.

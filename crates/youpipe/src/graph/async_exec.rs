@@ -25,7 +25,8 @@ use crate::{
     builder::{PanicSlot, record_panic},
     handoff::{
         AsyncReceiver, AsyncSendItem, AsyncSender, ClosedSet, Receiver as SyncReceiver,
-        TryRecvError, WakerSlot, cancel_active, channel,
+        TryRecvError, WakerSlot, cancel_active,
+        channel::graph_channel,
         mux::{self, AsyncIntake, AsyncOutlet, TryClaim},
         stage_batch,
     },
@@ -454,7 +455,7 @@ pub(crate) fn bridge<T>(core: &GraphCore, a_rx: AsyncReceiver<T>, buffer: usize)
 where
     T: Send + Unpin + 'static,
 {
-    let (s_tx, s_rx) = channel::<T>(buffer);
+    let (s_tx, s_rx) = graph_channel::<T>(buffer);
     let spawner = core
         .spawner
         .as_ref()

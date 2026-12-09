@@ -74,7 +74,12 @@ blocking anchor parked on every open input at once — sync workers via crossfir
 parked on a single input deadlocks DAGs, see
 `FanIn::anchor`), and the
 scheduling faces are the same `ComputePool` (sync nodes) and `AsyncRuntime`
-(async nodes, pull-based async sources). Output delivery is batched
+(async nodes, pull-based async sources). Edge capacity is resolved once at run
+assembly from the topology: `max(buffer_size, producers × 4)` for a sync
+consumer, and for one feeding an async node at that node's ring budget (8× its
+in-flight bound) split across its in-edges — the edges are drained together at
+that bound, not at the sync default (see
+[benchmarks/graph.md](benchmarks/graph.md) "Async-fed edge rings"). Output delivery is batched
 (`Broadcast::send_batch`, `YOUPIPE_GRAPH_TX_BATCH`): feeders and workers
 stage each claim batch and every open edge takes one `try_send_batch` per
 free run with a per-item blocking fallback — per-item output sends measured
@@ -160,8 +165,9 @@ crates/youpipe/src/
 │   │                 #   graph async nodes multiplex io_concurrency in-flight
 │   │                 #   futures over ≤ runtime-worker driver tasks
 │   ├── ring_cache.rs # Per-run channel ring recycling (YOUPIPE_RING_CACHE,
-│   │                 #   default off — falsified on its target shapes, kept as
-│   │                 #   the A/B vehicle over the fork's try_reset)
+│   │                 #   default off for the stream spawn walk — falsified on
+│   │                 #   its target shapes; YOUPIPE_GRAPH_RING_CACHE, default
+│   │                 #   on for the graph edge rings)
 │   ├── sharded.rs    # Per-worker sharded terminal channel (sync default on)
 │   ├── worker.rs     # The engine-agnostic claim → map/expand → deliver worker
 │   │                 #   loops (claim_map_deliver / claim_expand_deliver,

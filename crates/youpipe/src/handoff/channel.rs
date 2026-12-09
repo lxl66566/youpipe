@@ -70,7 +70,22 @@ pub type Receiver<T> = SyncReceiver<T>;
 /// Create a bounded blocking MPMC channel.
 #[must_use]
 pub fn channel<T: Send + 'static>(capacity: usize) -> (SyncSender<T>, SyncReceiver<T>) {
-    if super::ring_recycle_enabled() {
+    channel_inner(capacity, super::ring_recycle_enabled())
+}
+
+/// Graph-edge MPMC channel: the same construction under the graph engine's
+/// own `YOUPIPE_GRAPH_RING_CACHE` scope (see `handoff::graph_ring_recycle_enabled`).
+pub(crate) fn graph_channel<T: Send + 'static>(
+    capacity: usize,
+) -> (SyncSender<T>, SyncReceiver<T>) {
+    channel_inner(capacity, super::graph_ring_recycle_enabled())
+}
+
+fn channel_inner<T: Send + 'static>(
+    capacity: usize,
+    recycle: bool,
+) -> (SyncSender<T>, SyncReceiver<T>) {
+    if recycle {
         if let Some((tx, rx)) = super::ring_cache::recycled::<mpmc::Array<T>, _, _>(capacity) {
             return (SyncSender { tx }, SyncReceiver { rx });
         }
@@ -203,7 +218,22 @@ pub struct AsyncReceiver<T: Send + Unpin + 'static> {
 pub fn async_channel<T: Send + Unpin + 'static>(
     capacity: usize,
 ) -> (AsyncSender<T>, AsyncReceiver<T>) {
-    if super::ring_recycle_enabled() {
+    async_channel_inner(capacity, super::ring_recycle_enabled())
+}
+
+/// Graph-edge async MPMC channel: the same construction under the graph
+/// engine's own `YOUPIPE_GRAPH_RING_CACHE` scope.
+pub(crate) fn graph_async_channel<T: Send + Unpin + 'static>(
+    capacity: usize,
+) -> (AsyncSender<T>, AsyncReceiver<T>) {
+    async_channel_inner(capacity, super::graph_ring_recycle_enabled())
+}
+
+fn async_channel_inner<T: Send + Unpin + 'static>(
+    capacity: usize,
+    recycle: bool,
+) -> (AsyncSender<T>, AsyncReceiver<T>) {
+    if recycle {
         if let Some((tx, rx)) = super::ring_cache::recycled::<mpmc::Array<T>, _, _>(capacity) {
             return (AsyncSender { tx }, AsyncReceiver { rx });
         }
@@ -227,7 +257,22 @@ pub fn async_channel<T: Send + Unpin + 'static>(
 pub fn sync_async_channel<T: Send + Unpin + 'static>(
     capacity: usize,
 ) -> (SyncSender<T>, AsyncReceiver<T>) {
-    if super::ring_recycle_enabled() {
+    sync_async_channel_inner(capacity, super::ring_recycle_enabled())
+}
+
+/// Graph-edge mixed-mode channel: the same construction under the graph
+/// engine's own `YOUPIPE_GRAPH_RING_CACHE` scope.
+pub(crate) fn graph_sync_async_channel<T: Send + Unpin + 'static>(
+    capacity: usize,
+) -> (SyncSender<T>, AsyncReceiver<T>) {
+    sync_async_channel_inner(capacity, super::graph_ring_recycle_enabled())
+}
+
+fn sync_async_channel_inner<T: Send + Unpin + 'static>(
+    capacity: usize,
+    recycle: bool,
+) -> (SyncSender<T>, AsyncReceiver<T>) {
+    if recycle {
         if let Some((tx, rx)) = super::ring_cache::recycled::<mpmc::Array<T>, _, _>(capacity) {
             return (SyncSender { tx }, AsyncReceiver { rx });
         }

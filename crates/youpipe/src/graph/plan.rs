@@ -336,19 +336,19 @@ where
         // erased pair (inference would otherwise pick the first arm's types).
         let pair: (Erased, Erased) = match (up_async, down_async) {
             (false, false) => {
-                let (tx, rx) = crate::handoff::channel::<T>(buffer);
+                let (tx, rx) = crate::handoff::channel::graph_channel::<T>(buffer);
                 (Box::new(tx), Box::new(rx))
             },
             (false, true) => {
-                let (tx, rx) = crate::handoff::sync_async_channel::<T>(buffer);
+                let (tx, rx) = crate::handoff::channel::graph_sync_async_channel::<T>(buffer);
                 (Box::new(tx), Box::new(rx))
             },
             (true, true) => {
-                let (tx, rx) = crate::handoff::async_channel::<T>(buffer);
+                let (tx, rx) = crate::handoff::channel::graph_async_channel::<T>(buffer);
                 (Box::new(tx), Box::new(rx))
             },
             (true, false) => {
-                let (tx, a_rx) = crate::handoff::async_channel::<T>(buffer);
+                let (tx, a_rx) = crate::handoff::channel::graph_async_channel::<T>(buffer);
                 let rx = super::async_exec::bridge(core, a_rx, buffer);
                 (Box::new(tx), Box::new(rx))
             },

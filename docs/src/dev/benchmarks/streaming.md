@@ -362,7 +362,7 @@ Cross-process drift on these rows is ±30 % (the same shape read 137–211 µs a
 
 Verdicts on the fixed-cost candidates:
 
-- **Ring recycling** stays falsified ([graph.md](graph.md) "Per-run ring recycling"): a bare constructor is 70–180 ns (14 rings of 71 slots: 1.5 µs), while the in-situ per-ring reading is 0.2–1.1 µs. The in-situ excess is first-touch/allocator and cross-core contention with the stages already running at that point of the recursive spawn walk, none of which a parked-allocation reset removes.
+- **Ring recycling** stays falsified for the stream spawn walk ([graph.md](graph.md) "Per-run ring recycling"): a bare constructor is 70–180 ns (14 rings of 71 slots: 1.5 µs), while the in-situ per-ring reading is 0.2–1.1 µs. The in-situ excess is first-touch/allocator and cross-core contention with the stages already running at that point of the recursive spawn walk, none of which a parked-allocation reset removes. (The graph engine's 3-edge-ring shape was re-gated on the assembly-only ids and landed default-on; [graph.md](graph.md) "Per-run graph ring recycling: landed".)
 - **Per-run `Vec`/`Arc`/`Box` churn** is not a class: after rings and submission the whole spawn walk leaves 0.3–4.4 µs, the sender fan-out is 30 Arc clones, and `submit_batch` of 30 zero-sized jobs measures 12 ns/job in isolation. One heap box per parking job is inherent to the pool's `FnOnce` job storage.
 - **Pool resolution** costs 0.10–0.17 µs (the global pool is a `OnceLock`); there is nothing duplicated to remove.
 - **Eager vs lazy terminal allocation** has no lever left: the ordered window already materializes on the first out-of-order arrival, and at 1K every granted worker claims from its shard, so a lazy shard would only move the allocation into the run.

@@ -188,7 +188,7 @@ Graph-level knobs (same semantics as the stream engine):
 | --- | --- |
 | `with_compute_pool(pool)` | sync nodes run on this pool instead of the default |
 | `with_compute_workers(n)` | pin the compute-worker budget divided across sync nodes |
-| `with_buffer_size(n)` | capacity of every edge channel (backpressure) |
+| `with_buffer_size(n)` | capacity of every edge channel (backpressure); an edge into an async node keeps a share of that node's `8 × io_concurrency` budget |
 | `with_cancel(token)` | attach a cancellation token |
 | `with_async_pool(pool)` | reuse an `AsyncRuntime` pool across runs |
 | `with_runtime(..)` | switch the `AsyncRuntime` backend type |

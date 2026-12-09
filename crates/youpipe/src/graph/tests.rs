@@ -20,6 +20,41 @@ fn n_items(native: u64) -> u64 {
 /// `Clone` bound is broadcast-only.
 struct Opaque(u64);
 
+/// An async node's ring budget is split across its in-edges: a single or
+/// two-source input keeps a depth above the shared `buffer_size` floor, a fan-in
+/// of `ASYNC_FED_EDGE_DEPTH` sources or wider keeps the floor itself. Sync
+/// consumers never take the rule.
+#[test]
+fn async_fed_edges_get_deep_rings() {
+    use super::{exec::unpinned_edge_capacity, plan::NodeKind};
+
+    assert_eq!(
+        unpinned_edge_capacity(256, 30, NodeKind::Sync, 8, 1),
+        256,
+        "sync consumer: the stream floor only"
+    );
+    assert_eq!(
+        unpinned_edge_capacity(256, 30, NodeKind::Async, 128, 1),
+        1024,
+        "default 128 in-flight slots, one input"
+    );
+    assert_eq!(
+        unpinned_edge_capacity(256, 30, NodeKind::Async, 128, 2),
+        512,
+        "the budget halves across two inputs"
+    );
+    assert_eq!(
+        unpinned_edge_capacity(256, 30, NodeKind::Async, 128, 8),
+        256,
+        "eight inputs exhaust the budget: the shared floor"
+    );
+    assert_eq!(
+        unpinned_edge_capacity(256, 30, NodeKind::Async, 4, 1),
+        256,
+        "a small pinned bound stays under the sync floor"
+    );
+}
+
 /// Two nodes in a cycle never reach in-degree zero; the panic names them.
 #[test]
 #[should_panic(expected = "cycle detected")]

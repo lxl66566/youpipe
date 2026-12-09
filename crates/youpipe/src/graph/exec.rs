@@ -598,6 +598,36 @@ where
 
 // ── Budget resolution and the spawn walk ──
 
+/// Ring budget of an async node, in multiples of its in-flight admission bound
+/// (`io_concurrency`): the node's in-edges are drained by its in-flight items,
+/// so sizing them by `buffer_size` (256) parks producers far below the bound.
+/// The budget is per node, not per edge — a wide fan-in would otherwise carry
+/// one budget per source, which costs the 8-source fan-in 38 % at 1K. Readings
+/// in `docs/src/dev/benchmarks/graph.md` "Async-fed edge rings".
+const ASYNC_FED_EDGE_DEPTH: usize = 8;
+
+/// Capacity of one unpinned edge: the configured buffer floored at the upstream
+/// producer count x 4 (the stream engine's stage-output floor), and for an edge
+/// into an async consumer floored at that node's ring budget
+/// ([`ASYNC_FED_EDGE_DEPTH`] x its in-flight bound) split across its in-edges.
+/// The shared floor is also the split's lower bound, so a fan-in of
+/// `>= ASYNC_FED_EDGE_DEPTH` sources keeps the configured ring.
+pub(super) fn unpinned_edge_capacity(
+    buffer_size: usize,
+    producers: usize,
+    consumer: NodeKind,
+    consumer_in_flight: usize,
+    consumer_in_degree: usize,
+) -> usize {
+    let base = floored_channel_capacity(buffer_size, producers);
+    if consumer.is_async() {
+        let budget = consumer_in_flight.saturating_mul(ASYNC_FED_EDGE_DEPTH);
+        base.max(budget / consumer_in_degree.max(1))
+    } else {
+        base
+    }
+}
+
 /// One out-edge bundle consumed by the walk: target, resolved buffer and the
 /// type-erased connector.
 struct OutEdge {
@@ -769,20 +799,31 @@ pub(crate) fn run_graph<R: AsyncRuntime>(builder: GraphBuilder<R>) -> std::io::R
 
     // Snapshot the per-node buffer pins before the nodes are consumed by the
     // reorder below, then bundle every edge under its upstream node with the
-    // edge's resolved capacity: the upstream node's explicit pin verbatim,
-    // or the configured buffer floored at the upstream producer count x 4
-    // (the same floor the stream engine applies to stage outputs —
-    // producing workers always keep a few free slots ahead).
+    // edge's resolved capacity: the upstream node's explicit pin verbatim, or
+    // the unpinned rule (stream floor, plus the async-consumer node budget
+    // split across its in-edges).
     let n = plan.nodes.len();
     let buffer_pins: Vec<_> = plan.nodes.iter().map(|node| node.opts.buffer).collect();
-    // Kind snapshot for the claim-scope resolution below (the node table is
+    // Kind and in-degree snapshots for the resolution below (the node table is
     // consumed by the reorder before the walk).
     let kinds: Vec<NodeKind> = plan.nodes.iter().map(|node| node.kind).collect();
+    let mut in_degrees = vec![0usize; n];
+    for edge in &plan.edges {
+        in_degrees[edge.down] += 1;
+    }
     let mut out_edges: Vec<Vec<OutEdge>> = (0..n).map(|_| Vec::new()).collect();
     for edge in plan.edges {
         let producers = run.workers[edge.up];
         let buffer = buffer_pins[edge.up].map_or_else(
-            || floored_channel_capacity(config.buffer_size, producers),
+            || {
+                unpinned_edge_capacity(
+                    config.buffer_size,
+                    producers,
+                    kinds[edge.down],
+                    run.workers[edge.down],
+                    in_degrees[edge.down],
+                )
+            },
             std::num::NonZeroUsize::get,
         );
         out_edges[edge.up].push(OutEdge {

@@ -36,6 +36,13 @@
 //!   mixed ring the async node drains slowly — the ring-head CAS rhythm `ClaimWindow` amortizes —
 //!   while node `a` feeds a pure-sync ring and keeps the fixed share (the scope gate's both arms in
 //!   one shape). `cpu` vs `cheap` pairs the amortized read with the channel-dominated one.
+//! * `assembly_{empty,one}_graph` — assembly-only pair, no size axis: the `chain_cpu` topology
+//!   driven with zero and with one source item. The body is the whole per-run assembly — plan walk,
+//!   three edge rings, the spawn dispatch of all 32 pool jobs, the drain gate — so a per-run
+//!   lever's mass reads directly instead of as a share of a 130+ µs @1K row. The empty source still
+//!   spawns every worker (the feeder job and both node batches are dispatched before any of them
+//!   runs; nothing short-circuits on an empty iterator), so the 32 jobs are part of the measured
+//!   cost. `assembly_one` minus `assembly_empty` is one item's transit.
 //!
 //! The strict `chain_*` A/B is one interleaved `ab_pair` in the SAME binary
 //! (graph = candidate, stream = baseline), so recompile layout noise cannot
@@ -425,5 +432,29 @@ fn main() {
             n,
         ));
     }
+
+    // Assembly-only rows (no size axis): the chain topology with zero and with
+    // one source item, so the per-run cost is the measurement itself.
+    builder = builder
+        .bench(common::elements(
+            tourbillon::bench_with_setup_mut(
+                &common::id("graph_shapes/assembly_empty_graph", 0),
+                Vec::<u64>::new,
+                |v: Vec<u64>| {
+                    bb(run_chain_graph(v, false));
+                },
+            ),
+            0,
+        ))
+        .bench(common::elements(
+            tourbillon::bench_with_setup_mut(
+                &common::id("graph_shapes/assembly_one_graph", 1),
+                || vec![0u64],
+                |v: Vec<u64>| {
+                    bb(run_chain_graph(v, false));
+                },
+            ),
+            1,
+        ));
     tourbillon::main_with(builder);
 }
