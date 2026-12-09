@@ -19,6 +19,10 @@ jobs:
       # Docs edits land through PRs like code; gate intra-book links before
       # any toolchain setup (fails fast, needs only bash + git).
       - run: perf/verify/linkcheck.sh
+      # Bench registration scan: a `bench_with_setup`/`ab_pair` body that
+      # clones its own input times an unaccounted memcpy (same class as the
+      # 2026-12-09 audit). Source scan only, no toolchain needed.
+      - run: perf/verify/bench-setup.sh
       - name: Setup sccache-cache
         uses: mozilla-actions/sccache-action@v0.0.9
       - uses: dtolnay/rust-toolchain@stable

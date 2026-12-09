@@ -17,6 +17,25 @@ fn cpu_work(x: u64) -> u64 {
     r
 }
 
+/// Entry input with the keep-warm declaration held alongside it (todo #40):
+/// the guard arms the pool for the whole timed loop, so it belongs to the
+/// entry setup. The per-execution clone carries the payload only — re-arming
+/// per iteration would time a declaration the run does not perform.
+struct WarmInput {
+    items: Vec<u64>,
+    // Held, never read: dropping it disarms the hint.
+    _guard: Option<youpipe::KeepWarm>,
+}
+
+impl Clone for WarmInput {
+    fn clone(&self) -> Self {
+        Self {
+            items: self.items.clone(),
+            _guard: None,
+        }
+    }
+}
+
 fn main() {
     common::init();
     let mut builder = RegistryBuilder::new();
@@ -33,17 +52,18 @@ fn main() {
                 // no custom pool dispatches its sync stages on the global
                 // compute pool, so the guard covers this run's dispatch. The
                 // guard lives in the entry's setup, i.e. across the whole
-                // timed loop; the body's own clone is timed work.
-                tourbillon::bench_with_setup(
+                // timed loop. The engine takes ownership, so the harness hands
+                // the body a fresh clone per execution (`bench_with_setup_mut`)
+                // and reports its share instead of hiding a body-side clone in
+                // the timed region.
+                tourbillon::bench_with_setup_mut(
                     &common::id("mixed_load/youpipe_stream_cpu", size),
-                    move || {
-                        (
-                            (0..n).collect::<Vec<u64>>(),
-                            common::keep_warm_hint(size == 1_000),
-                        )
+                    move || WarmInput {
+                        items: (0..n).collect::<Vec<u64>>(),
+                        _guard: common::keep_warm_hint(size == 1_000),
                     },
-                    |(src, _guard): &(Vec<u64>, Option<youpipe::KeepWarm>)| {
-                        let r = stream(src.clone()).stage(|x: u64| bb(cpu_work(x))).run();
+                    |input: WarmInput| {
+                        let r = stream(input.items).stage(|x: u64| bb(cpu_work(x))).run();
                         bb(r);
                     },
                 ),

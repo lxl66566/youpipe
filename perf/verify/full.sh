@@ -10,7 +10,8 @@
 #   perf/verify/full.sh --stage loom
 #
 # Stages:
-#   native  cargo nextest (workspace) + doctests + clippy -D warnings
+#   native  perf/verify/bench-setup.sh (bench registration source scan) +
+#           cargo nextest (workspace) + doctests + clippy -D warnings
 #           (default features), plus the CI-parity --all-features clippy
 #           line on unix only — youpipe's hotpath-cpu feature forwards to
 #           upstream hotpath's, which compile_error!s off macOS/Linux
@@ -97,6 +98,10 @@ stage_native() {
     # suspends set -e for everything below — so every command accumulates
     # rc explicitly; a trailing echo must never mask a failure.
     local rc=0
+    # Source-scan gate first: milliseconds, and it must fail before the
+    # toolchain work (a bench body cloning its own input is a registration
+    # defect no test can see).
+    bash perf/verify/bench-setup.sh || rc=1
     # nextest over the workspace (default-members' 360 tests + the fork
     # crates' suites). -j default 8 + one retry: crossfire's spin-consumer
     # MPSC tests starve under high process parallelism on a loaded shared

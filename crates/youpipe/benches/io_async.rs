@@ -136,13 +136,15 @@ fn main() {
         ));
 
         // youpipe sync stream: blocking sleep on the compute pool (N threads).
-        let tasks_ro = tasks.clone();
+        // The engine takes ownership, so the per-execution clone is the
+        // harness's (`bench_with_setup_mut`) and its share is reported.
+        let tasks_any = tasks.clone();
         builder = builder.bench(common::elements(
-            tourbillon::bench_with_setup(
+            tourbillon::bench_with_setup_mut(
                 &common::id("io_async_pure/youpipe_blocking", size),
-                move || tasks_ro.clone(),
-                |v: &Vec<(u64, Duration)>| {
-                    let r = stream(v.clone())
+                move || tasks_any.clone(),
+                |v: Vec<(u64, Duration)>| {
+                    let r = stream(v)
                         .stage(|(x, dur): (u64, Duration)| bb(blocking_io(x, dur)))
                         .run();
                     bb(r);
@@ -257,13 +259,13 @@ fn main() {
 
         // youpipe run_multi_stage: both stages blocking on the compute pool
         // (the previous all-sync baseline).
-        let items_ro = items.clone();
+        let items_any = items.clone();
         builder = builder.bench(common::elements(
-            tourbillon::bench_with_setup(
+            tourbillon::bench_with_setup_mut(
                 &common::id("io_async_mixed/youpipe_mixed_blocking", size),
-                move || items_ro.clone(),
-                |v: &Vec<MixedItem>| {
-                    let r = stream(v.clone())
+                move || items_any.clone(),
+                |v: Vec<MixedItem>| {
+                    let r = stream(v)
                         .stage(|((x, iters), dur): ((u64, u32), Duration)| {
                             (bb(cpu_work(x, iters)), dur)
                         })

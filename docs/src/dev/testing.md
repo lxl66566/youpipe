@@ -12,15 +12,12 @@ perf/verify/loom.sh            # youpipe (two builds) + vendored queue + crossfi
                               # (five independent blocks run concurrently; LOOM_BLOCKS
                               #  selects a subset, LOOM_SERIAL=1 sequential execution)
 perf/verify/linkcheck.sh       # mdbook intra-book link targets (docs/src)
+perf/verify/bench-setup.sh     # bench registration scan: no input clone in the timed body
 perf/verify/full.sh            # one-shot release gate: native + miri + loom + bench
                               # (--stage native,miri,... runs/ resumes a subset)
 ```
 
-Of these, `linkcheck.sh` runs in CI verbatim (first step of the Test
-workflow's PR gate and before the Docs workflow's `mdbook build`), and
-the CI miri/loom jobs invoke `miri.sh`/`loom.sh` with their full default
-target lists (see `.github/workflows/test.yml`), so target-list changes
-land in the scripts and both environments pick them up together.
+Of these, `linkcheck.sh` and `bench-setup.sh` run in CI verbatim (first steps of the Test workflow's PR gate, and `linkcheck.sh` before the Docs workflow's `mdbook build`), and the CI miri/loom jobs invoke `miri.sh`/`loom.sh` with their full default target lists (see `.github/workflows/test.yml`), so target-list changes land in the scripts and both environments pick them up together.
 
 ## Doc snippet compilation
 
