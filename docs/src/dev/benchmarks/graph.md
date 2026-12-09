@@ -327,12 +327,24 @@ A `chain` @1K run (4 nodes, 3 edges) dispatches 32 pool jobs as **4 batches** �
 | member | per run | note |
 | ------ | ------- | ---- |
 | submission total | 4.4–8.6 µs | `dispatch_jobs` wall time for all 4 batches |
-| `injector push_n` | 3.4–5.9 µs | per-slot `fetch_or(WRITE, Release)` publish + segment reserve |
+| `injector push_n` | 3.4–5.9 µs | segment reserve + slot publish (the `WRITE` flag is not the mass, see below) |
 | wake scan (`new_injected_jobs`) | 0.2–2.1 µs | 4 scans/run; the first carries the parked-worker futex wakes |
 | per-job wrapper (`HeapJob::new` + 3 `Arc` clones) | 0.2–0.7 µs | the whole box-and-clone slice |
 | `DoneCounter::dec` | 1.8–7.5 µs | 32 lock round-trips on one mutex-guarded count |
 
-Both follow-up levers stayed under the 2 % floor and left no code behind: a per-batch `Box<[F]>` job representation was falsified by attribution (it only moves the ≤0.7 µs box allocation), and the atomic `DoneCounter` (one `fetch_sub` per job, the mutex taken only on the zero crossing and by a parking waiter) was implemented, tested and reverted after reading `graph_shapes/chain_cpu/1000/graph` **−0.00 % [±0.698 %]** with the `.../stream` control at −0.41 % [±0.42 %] — the per-job decrements overlap the drain, only the last gates `done.wait()`. Numbers, mechanism and reopen conditions in [dead-ends.md](../dead-ends.md). The dispatch mass that does exist (`push_n`'s per-slot publish) is injector-fork mechanism, not reachable from `graph/`, and the per-node batching it already uses is the maximum the execution-overlap constraint allows (cross-node batching was falsified 2026-11-05 in "Per-run assembly attribution").
+Both follow-up levers stayed under the 2 % floor and left no code behind: a per-batch `Box<[F]>` job representation was falsified by attribution (it only moves the ≤0.7 µs box allocation), and the atomic `DoneCounter` (one `fetch_sub` per job, the mutex taken only on the zero crossing and by a parking waiter) was implemented, tested and reverted after reading `graph_shapes/chain_cpu/1000/graph` **−0.00 % [±0.698 %]** with the `.../stream` control at −0.41 % [±0.42 %] — the per-job decrements overlap the drain, only the last gates `done.wait()`. Numbers and mechanism in [dead-ends.md](../dead-ends.md). The per-node batching the graph side already uses is the maximum the execution-overlap constraint allows (cross-node batching was falsified 2026-11-05 in "Per-run assembly attribution").
+
+A third lever, on the fork side, falsified the table's `push_n` reading itself: the injector's per-slot `fetch_or(WRITE, Release)` publish was replaced with a single `Release` store (sound via one ordering this fork did not have — the block destroy scan has to wait for the slot's `WRITE` bit before it marks `DESTROY`; the full argument is in [dead-ends.md](../dead-ends.md) "Single-store slot publish in the injector fork"). Replay-interleave A/B against the pre-change fingerprint (`graph_shapes` @1K, 256–1024 pairs/id, high confidence):
+
+| id | Δ |
+| --- | --- |
+| `graph_shapes/chain_cpu/1000/graph` | **+1.47 %** |
+| `graph_shapes/diamond_cpu_graph/1000` | **+1.90 %** |
+| `graph_shapes/chain_cpu/1000/stream` (same-binary drift control) | −1.38 % |
+| `graph_shapes/diamond_cpu_stream/1000` | −1.54 % (inconclusive) |
+| `chain_cheap/1000/{graph,stream}`, `diamond_cheap_graph/1000`, `fanin_cheap_graph/1000` | +0.18 / +0.20 / +0.10 / +0.03 % |
+
+Both arms of a pair ride the identical publish path, so the split sign is the binary-layout class, and no cell reaches the 2 % floor: the `WRITE` RMW is not a measurable share of the dispatch, and the 3.4–5.9 µs `push_n` mass is the segment reserve, the block install and the cache-line hand-off to the draining workers. The graph side remains the wrong axis for it, and so is the flag write.
 
 ## Deep fan-in async caliber (2026-12-09)
 

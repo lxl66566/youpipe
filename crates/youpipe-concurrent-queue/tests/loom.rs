@@ -336,3 +336,53 @@ fn spsc_push_n() {
         assert_eq!(recv_values, (0..limit).collect::<Vec<_>>());
     });
 }
+
+#[test]
+fn mpmc_push_n() {
+    // Two producers reserving segments of the same queue while a consumer
+    // drains it: the single-producer model above never takes `push_n`'s
+    // tail-CAS retry path, the first-block-install race, nor a pop that spins
+    // on a reserved but unpublished slot.
+    // Three threads over the whole `push_n` reservation loop exceed loom's
+    // default exploration budget; one preemption bound keeps it tractable while
+    // still permuting every publish/pop order the slot protocol distinguishes.
+    let mut model = loom::model::Builder::new();
+    model.preemption_bound = Some(1);
+    model.check(|| {
+        use loom::sync::atomic::AtomicUsize;
+        use loom::sync::Arc;
+
+        let q = Arc::new(ConcurrentQueue::<usize>::unbounded());
+        let limit = 2usize;
+        // The last producer to finish closes the queue, so the drain loop
+        // below terminates.
+        let pending = Arc::new(AtomicUsize::new(2));
+
+        let spawn = |range: std::ops::Range<usize>| {
+            let q = Arc::clone(&q);
+            let pending = Arc::clone(&pending);
+            thread::spawn(move || {
+                assert_eq!(q.push_n(range), limit);
+                if pending.fetch_sub(1, Ordering::SeqCst) == 1 {
+                    q.close();
+                }
+            })
+        };
+        let producers = [spawn(0..limit), spawn(limit..2 * limit)];
+
+        let mut recv_values = vec![];
+        loop {
+            match q.pop() {
+                Ok(value) => recv_values.push(value),
+                Err(PopError::Empty) => thread::yield_now(),
+                Err(PopError::Closed) => break,
+            }
+        }
+
+        for producer in producers {
+            producer.join().unwrap();
+        }
+        recv_values.sort_unstable();
+        assert_eq!(recv_values, (0..2 * limit).collect::<Vec<_>>());
+    });
+}
