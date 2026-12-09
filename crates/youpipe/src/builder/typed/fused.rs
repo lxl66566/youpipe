@@ -133,6 +133,10 @@ impl ExecOptions {
     /// fields. The returned [`ExecPool`] owns a transient pool when the
     /// oversubscribe/budget hints ask for one; keep it alive until the
     /// terminal returns (dropping it parks the pool in the recycling cache).
+    ///
+    /// Terminals over an empty batch return their identity **before** calling
+    /// this: a transient pool acquired for zero items parks a whole thread
+    /// population, and a cold-cache construction spawns it.
     pub(crate) fn resolve(&self) -> ExecPool<'_> {
         resolve_exec_pool(
             self.compute_pool.as_ref(),
@@ -3041,6 +3045,7 @@ where
 /// A [`LeafCleanup`] guard runs the same cleanup on **panic** (unwind),
 /// disarmed by `mem::forget` on both the `Ok` and `Err` return paths —
 /// identical structure to the guard in `par_index_leaf`.
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 fn par_index_try_leaf<T, R, E, OP>(input: &[T], output: &mut [R], op: &OP) -> Result<(), E>
 where
     T: Send,
@@ -3100,6 +3105,7 @@ where
 /// `inject_batch`, every worker busy at t≈0 — no fork/join ramp-up. On-pool
 /// callers keep the single tree unless `YOUPIPE_ONPOOL_HYBRID` enables the
 /// hybrid path (see `hybrid_dispatch` / `onpool_hybrid_mode`).
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 fn par_index_try_collect<T, R, E, OP>(
     items: Vec<T>,
     op: &OP,
@@ -4333,12 +4339,13 @@ where
         let items = self.items;
         let stages = self.stages;
         let n = items.len();
+        if n == 0 {
+            return init;
+        }
         let exec = self.exec.resolve();
         let pool = exec.as_pool();
         match terminal_plan(n, self.exec.config.workload, pool.num_workers()) {
             // Serial fold: a single accumulator, no per-leaf `init` clones.
-            // The Serial arm covers the empty batch too (`n == 0` folds to
-            // `init`).
             TerminalPlan::Serial => {
                 let mut acc = init;
                 if S::MAY_FILTER {
@@ -4378,11 +4385,15 @@ where
         let items = self.items;
         let stages = self.stages;
         let n = items.len();
+        if n == 0 {
+            // The additive identity, without resolving the exec pool.
+            return std::iter::empty().sum();
+        }
         let exec = self.exec.resolve();
         let pool = exec.as_pool();
         match terminal_plan(n, self.exec.config.workload, pool.num_workers()) {
-            // The Serial arm covers the empty batch too (Sum over an empty
-            // iterator is the additive identity).
+            // A fully filtered batch folds to the additive identity
+            // ([`Sum`](std::iter::Sum) over an empty iterator).
             TerminalPlan::Serial => {
                 if S::MAY_FILTER {
                     items
@@ -4708,12 +4719,13 @@ where
         let items = self.items;
         let stages = self.stages;
         let n = items.len();
+        if n == 0 {
+            return Ok(init);
+        }
         let exec = self.exec.resolve();
         let pool = exec.as_pool();
         match terminal_plan(n, self.exec.config.workload, pool.num_workers()) {
             // Serial fold: a single accumulator, no per-leaf `init` clones.
-            // The Serial arm covers the empty batch too (`n == 0` folds to
-            // `init`).
             TerminalPlan::Serial => {
                 let mut acc = init;
                 for item in items {
@@ -5836,6 +5848,7 @@ fn place_filter_rec<'i, S, E>(
 
 /// Drive the two-pass count-then-place filter collect (see the section
 /// comment). `depth` is the same split budget the merge tree would use.
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 fn fused_filter_collect_by_ref_ctp<'i, S, E>(
     pool: &ComputePool,
     input: &'i [E],
@@ -6402,6 +6415,7 @@ fn compact_filter_rec<R>(
 /// Propagates any panic raised by `stages` after dropping every live output
 /// slot (unlike ctp's place pass, where completed siblings' outputs leak —
 /// see the walk below for why wtc can afford full cleanup).
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 fn fused_filter_collect_by_ref_wtc<'i, S, E>(
     pool: &ComputePool,
     input: &'i [E],

@@ -369,6 +369,9 @@ where
     /// error. Drives the same work-stealing core as
     /// [`crate::TryPipe::try_collect`], minus the `'static` bounds.
     pub fn try_collect(self) -> Result<Vec<O>, E> {
+        if self.items.is_empty() {
+            return Ok(Vec::new());
+        }
         let exec = self.exec.resolve();
         let pool = exec.as_pool();
         fused_try_collect_scoped(
@@ -392,6 +395,9 @@ where
     where
         F: Fn(O, O) -> O + Sync,
     {
+        if self.items.is_empty() {
+            return Ok(None);
+        }
         let exec = self.exec.resolve();
         let pool = exec.as_pool();
         fused_try_reduce_scoped(self.items, self.stages, op, self.exec.config.workload, pool)
@@ -410,6 +416,9 @@ where
         F: Fn(A, O) -> A + Sync,
         C: Fn(A, A) -> A + Sync,
     {
+        if self.items.is_empty() {
+            return Ok(init);
+        }
         let exec = self.exec.resolve();
         let pool = exec.as_pool();
         fused_try_fold_scoped(
@@ -436,6 +445,9 @@ where
     /// top-level `Pipe::collect` — no `'static` bound required. When the
     /// stage chain contains a `Filter`, falls back to per-leaf `Vec` merge.
     pub fn collect(self) -> Vec<O> {
+        if self.items.is_empty() {
+            return Vec::new();
+        }
         let exec = self.exec.resolve();
         let pool = exec.as_pool();
         fused_collect_scoped(
@@ -478,6 +490,9 @@ where
     where
         F: Fn(O) + Sync,
     {
+        if self.items.is_empty() {
+            return;
+        }
         let exec = self.exec.resolve();
         let pool = exec.as_pool();
         fused_for_each_scoped(self.items, self.stages, f, self.exec.config.workload, pool);
@@ -502,6 +517,9 @@ where
     where
         F: Fn(O, O) -> O + Sync,
     {
+        if self.items.is_empty() {
+            return None;
+        }
         let exec = self.exec.resolve();
         let pool = exec.as_pool();
         fused_reduce_scoped(
@@ -527,6 +545,9 @@ where
         F: Fn(A, O) -> A + Sync,
         C: Fn(A, A) -> A + Sync,
     {
+        if self.items.is_empty() {
+            return init;
+        }
         let exec = self.exec.resolve();
         let pool = exec.as_pool();
         fused_fold_scoped(
@@ -552,6 +573,10 @@ where
     where
         O: std::iter::Sum + Send,
     {
+        if self.items.is_empty() {
+            // The additive identity, without resolving the exec pool.
+            return std::iter::empty().sum();
+        }
         let exec = self.exec.resolve();
         let pool = exec.as_pool();
         fused_reduce_scoped(
@@ -571,6 +596,9 @@ where
     ///
     /// Propagates any panic raised by the stage chain.
     pub fn count(self) -> usize {
+        if self.items.is_empty() {
+            return 0;
+        }
         let exec = self.exec.resolve();
         let pool = exec.as_pool();
         fused_reduce_scoped(

@@ -304,6 +304,10 @@ impl<S, I, O> Pipe<S, I, O> {
   −20 % at 100 k on `try_collect/youpipe_try_filter_owned` (5 interleaved
   rounds, 32-core).
 
+#### Empty batches — the terminal prologue
+
+Every terminal over an empty batch returns its identity (`Vec::new()`, `None`, `0`, `init`, the empty `Sum`, `Ok(..)`) **before** resolving the exec pool. The pool is the scheduling substrate, so a batch with no items has nothing to schedule on; resolving it anyway acquires a transient pool through the process-wide recycling cache (`with_compute_workers` / `with_oversubscribe`), which a cold cache turns into spawning the whole thread population for zero items (13-worker probe: 401 µs → 80 ns, and the pool cache stays empty). `Pipe` / `PipeRef` / `ScopedPipe` / `RangePipe` all honour it; `tests/empty_batch_pool.rs` counts `ComputePool::clear_cached_pools()` across every terminal kind.
+
 #### `Pipe::for_each()` / `ScopedPipe::for_each()` — Side-Effect Terminal
 
 ```rust

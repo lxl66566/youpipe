@@ -204,6 +204,9 @@ where
     /// [`Pipe::collect`](crate::Pipe::collect); the input slice is only read.
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub fn collect(self) -> Vec<O> {
+        if self.items.is_empty() {
+            return Vec::new();
+        }
         let exec = self.exec.resolve();
         let pool = exec.as_pool();
         fused_collect_by_ref(
@@ -228,6 +231,9 @@ where
     where
         F: Fn(O) + Sync,
     {
+        if self.items.is_empty() {
+            return;
+        }
         let exec = self.exec.resolve();
         let pool = exec.as_pool();
         fused_for_each_by_ref(self.items, self.stages, f, self.exec.config.workload, pool);
@@ -256,6 +262,9 @@ where
     where
         F: Fn(O, O) -> O + Sync,
     {
+        if self.items.is_empty() {
+            return None;
+        }
         let exec = self.exec.resolve();
         let pool = exec.as_pool();
         fused_reduce_by_ref(
@@ -282,6 +291,9 @@ where
         F: Fn(A, O) -> A + Sync,
         C: Fn(A, A) -> A + Sync,
     {
+        if self.items.is_empty() {
+            return init;
+        }
         let exec = self.exec.resolve();
         let pool = exec.as_pool();
         fused_reduce_by_ref(
@@ -305,6 +317,10 @@ where
     where
         O: std::iter::Sum + Send,
     {
+        if self.items.is_empty() {
+            // The additive identity, without resolving the exec pool.
+            return std::iter::empty().sum();
+        }
         let exec = self.exec.resolve();
         let pool = exec.as_pool();
         fused_reduce_by_ref(
@@ -325,6 +341,9 @@ where
     /// Propagates any panic raised by the stage chain.
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub fn count(self) -> usize {
+        if self.items.is_empty() {
+            return 0;
+        }
         let exec = self.exec.resolve();
         let pool = exec.as_pool();
         fused_reduce_by_ref(
@@ -479,6 +498,9 @@ where
     /// is only read.
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub fn try_collect(self) -> Result<Vec<O>, E> {
+        if self.items.is_empty() {
+            return Ok(Vec::new());
+        }
         let exec = self.exec.resolve();
         let pool = exec.as_pool();
         fused_try_collect_by_ref(self.items, self.stages, self.exec.config.workload, pool)
@@ -498,6 +520,9 @@ where
     where
         F: Fn(O, O) -> O + Sync,
     {
+        if self.items.is_empty() {
+            return Ok(None);
+        }
         let exec = self.exec.resolve();
         let pool = exec.as_pool();
         fused_try_reduce_by_ref(
@@ -523,6 +548,9 @@ where
         F: Fn(A, O) -> A + Sync,
         C: Fn(A, A) -> A + Sync,
     {
+        if self.items.is_empty() {
+            return Ok(init);
+        }
         let exec = self.exec.resolve();
         let pool = exec.as_pool();
         fused_try_reduce_by_ref(
