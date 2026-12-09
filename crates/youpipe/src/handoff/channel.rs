@@ -904,7 +904,7 @@ impl<T: Send + 'static> RecvItem<T> for SyncReceiver<T> {
 /// The non-blocking claim surface (`try_recv` + `try_recv_batch` +
 /// `is_disconnected`) shared by ALL FOUR receiver flavours — sync and async
 /// alike — so every non-blocking burst rhythm (the sharded terminals'
-/// round-robin pass `ShardSet::drain_pass`, [`claim_poll`], and the batch
+/// round-robin pass `ShardSet::drain_pass`, `claim_poll`, and the batch
 /// arms of the async terminal drains) is written once for both flavours
 /// (the full `RecvItem` cannot cover the async side: its `recv` returns a
 /// future, not a blocking call). [`RecvItem`] and [`AsyncRecvItem`] both

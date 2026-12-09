@@ -26,7 +26,7 @@
 //!
 //! # Backends
 //!
-//! - [`TokioPool`] (`tokio-runtime`, the default): wraps a `tokio::runtime::Handle`. The runtime's
+//! - `TokioPool` (`tokio-runtime`, the default): wraps a `tokio::runtime::Handle`. The runtime's
 //!   M:N work-stealing scheduler multiplexes many tasks over `n` OS threads.
 
 use std::future::Future;
@@ -84,7 +84,7 @@ pub trait AsyncRuntime: Clone + Send + Sync + 'static {
     ///
     /// Must not be called on a thread that is currently driving async tasks
     /// (an "async context"): blocking it would stall every task scheduled on
-    /// it. Backends reject this with a panic — [`TokioPool`] re-raises tokio's
+    /// it. Backends reject this with a panic — `TokioPool` re-raises tokio's
     /// nested-runtime error with a youpipe-specific message. Callers inside
     /// async code (e.g. an axum handler) must move the pipeline run onto a
     /// blocking thread, e.g. `tokio::task::spawn_blocking` (where `block_on`

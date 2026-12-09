@@ -73,6 +73,7 @@ places it (measured 7.6 cold-core migrations per iteration unpinned).
 use youpipe::{ComputePool, prelude::*};
 
 // Hot loop of large saturated batches: −4…−7 % vs the unpinned pool.
+let num_cpus = std::thread::available_parallelism().unwrap().get();
 let pool = ComputePool::new_pinned(num_cpus);
 loop {
     let r: Vec<_> = pipe_ref(&batch).map(transform).with_compute_pool(pool.clone()).collect();
@@ -156,7 +157,7 @@ use youpipe::prelude::*;
 
 // build_default() sizes workers from available_parallelism(); TokioPool is
 // cheap to clone (Arc'd runtime, duplicated Handle).
-let pool = TokioPool::build_default()?;
+let pool = TokioPool::build_default().unwrap();
 let r1 = batch_a.stream().with_async_pool(pool.clone())
     .stage_async(|x| async move { io(x).await })
     .run();

@@ -1,6 +1,17 @@
 //! **youpipe** — high-performance Rust concurrent pipeline batch processing
 //! framework.
 //!
+//! Three engines, one terminal-call shape:
+//!
+//! - [`Pipe`] ([`pipe`] / [`pipe_ref`]) — compile-time fused CPU chains.
+//! - [`StreamPipe`] ([`stream`]) — stages as separate units: async IO, fences, cancellation, 1-to-N
+//!   expansion, ordered output.
+//! - [`graph`](fn@graph) — runtime DAGs: broadcast fan-out, fair fan-in, several sources and sinks.
+//!
+//! `items.pipe()` / `items.stream()` ([`prelude::IterExt`]) are the sugar form
+//! of the free functions. The manual — user guide, tuning knobs and benchmark
+//! methodology — is at <https://lxl66566.github.io/youpipe/>.
+//!
 //! # Quick start
 //!
 //! ```

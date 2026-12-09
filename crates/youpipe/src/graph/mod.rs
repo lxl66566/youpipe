@@ -64,10 +64,10 @@ pub use crate::builder::{AsyncStageOptions, SyncStageOptions};
 /// configured `buffer_size` floored at the node's producer count × 4).
 pub type NodeOptions = SyncStageOptions;
 
-/// Per-node tuning for async graph nodes ([`GraphBuilder::node_async_with`]):
-/// the streaming [`AsyncStageOptions`] under its graph name. `io_concurrency`
-/// pins the node's in-flight item bound (default 128); `buffer` pins every
-/// outgoing edge's capacity as on [`NodeOptions`].
+/// Per-node tuning for async graph nodes (`GraphBuilder::node_async_with`,
+/// `tokio-runtime`): the streaming [`AsyncStageOptions`] under its graph name.
+/// `io_concurrency` pins the node's in-flight item bound (default 128);
+/// `buffer` pins every outgoing edge's capacity as on [`NodeOptions`].
 pub type AsyncNodeOptions = AsyncStageOptions;
 
 /// Handle to one node registered on a [`GraphBuilder`].

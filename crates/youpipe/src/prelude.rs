@@ -19,9 +19,10 @@
 #[cfg(feature = "tokio-runtime")]
 pub use crate::runtime::TokioPool;
 pub use crate::{
-    AsyncStageOptions, AsyncTxGate, ChainFloor, Collect, FenceOptions, FilterCollectMode,
-    GraphBuilder, Grouped, Identity, NodeHandle, Ordered, Pipe, PipeRef, PipelineConfig, RangePipe,
-    StreamPipe, StreamStart, SyncStageOptions, TryPipe, TryPipeRef, Unordered, Workload,
+    AsyncNodeOptions, AsyncStageOptions, AsyncTxGate, ChainFloor, Collect, FenceOptions,
+    FilterCollectMode, GraphBuilder, Grouped, Identity, NodeHandle, NodeOptions, Ordered, Pipe,
+    PipeRef, PipelineConfig, RangePipe, StreamPipe, StreamStart, SyncStageOptions, TryPipe,
+    TryPipeRef, Unordered, Workload,
     executor::{ComputePool, compute::MAX_COMPUTE_WORKERS},
     graph,
     handoff::{MpscReceiver, MpscSender, Receiver, Sender, async_channel, channel, mpsc_channel},

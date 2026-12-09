@@ -47,10 +47,12 @@ Pick whichever reads better at the call site.
 | Skewed item costs (a few slow items) | `pipe(items).with_workload(Workload::Unbalanced)` |
 | Async IO, mixed sync CPU + async IO | `stream(items).stage_async(..)` |
 | Cancellation, fences, 1-to-N expansion | `stream(items).with_cancel(..).fence(..).expand(..)` |
+| Non-linear dataflow (fan-out, fan-in, several sources/sinks) | `graph()` |
 
 `pipe` covers fused CPU chains; `stream` covers everything that needs stages
-as separate units: async IO, cancellation, fences, expansion. See
-[pipe](pipe.md) and [stream](stream.md).
+as separate units: async IO, cancellation, fences, expansion; `graph()` covers
+dataflow that branches or merges. See [pipe](pipe.md), [stream](stream.md) and
+[DAG pipelines](graph.md).
 
 ## Is youpipe the right tool?
 

@@ -1034,8 +1034,8 @@ impl SyncStageOptions {
 }
 
 /// Per-stage tuning for **async** stages — attach via
-/// [`StreamPipe::stage_async_with`]. Unset fields fall back to the
-/// pipeline-level [`PipelineConfig`]. There is no `workers` knob here: an
+/// `StreamPipe::stage_async_with` (`tokio-runtime`). Unset fields fall back to
+/// the pipeline-level [`PipelineConfig`]. There is no `workers` knob here: an
 /// async stage has no compute-pool workers, its fan-out is
 /// [`AsyncStageOptions::io_concurrency`] in-flight items (multiplexed over at
 /// most one driver task per async runtime worker thread).
@@ -4289,7 +4289,8 @@ impl<S, I, O, R: AsyncRuntime, M: StreamMode> StreamPipe<S, I, O, R, M> {
 
     /// Set the default concurrent-task fan-out for async stages
     /// (streaming-only). Overridable per stage via
-    /// [`AsyncStageOptions::io_concurrency`] on [`Self::stage_async_with`].
+    /// [`AsyncStageOptions::io_concurrency`] on `Self::stage_async_with`
+    /// (`tokio-runtime`).
     ///
     /// # Panics
     ///
@@ -6417,7 +6418,7 @@ where
     /// cannot block a thread that is running async tasks; wrap the call in
     /// `tokio::task::spawn_blocking` instead. To handle runtime
     /// construction failure gracefully, use [`try_run`](Self::try_run) or
-    /// pass a pre-built backend via [`with_async_pool`](Self::with_async_pool).
+    /// pass a pre-built backend via `with_async_pool` (`tokio-runtime`).
     pub fn run(self) -> Vec<O> {
         self.try_run().expect(
             "StreamPipe::run: failed to build async runtime (OS resource limit? pass a custom \

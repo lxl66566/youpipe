@@ -22,6 +22,10 @@ the CI miri/loom jobs invoke `miri.sh`/`loom.sh` with their full default
 target lists (see `.github/workflows/test.yml`), so target-list changes
 land in the scripts and both environments pick them up together.
 
+## Doc snippet compilation
+
+The user guide's Rust fences (`docs/src/guide/*.md`, `README.md`) are hand-written but not hand-verified: `crates/youpipe/build.rs` extracts every ```` ```rust ```` fence (mdbook's hidden `# ` lines unwrapped, the rustdoc convention) into `$OUT_DIR/guide_snippets.rs`, and `tests/guide_snippets.rs` includes it — one function per fence plus the helpers the snippets call without defining (`expensive`, `io`, `fetch`, `data`). Compile-only, nothing runs a pipeline; any `cargo nextest run` builds the target, so CI's `--all-features --all-targets` gate covers it. The fences document the default tokio configuration, hence the target's `tokio-runtime` gate. A fence that is illustrative pseudo-code opts out by carrying any info string other than plain `rust` (```` ```rust,ignore ````, ```` ```text ````) and is skipped.
+
 The `youpipe-sys` crate (workspace member `crates/youpipe-sys`) provides a
 unified `Mutex`/`Condvar`/atomics API via
 `cfg`:

@@ -65,9 +65,10 @@ set the behavior is bit-for-bit the env-knob default. The remaining
 data-plane knobs stay env-only: their off positions are bench-isolation
 vehicles (`YOUPIPE_BATCH_RECV`, `YOUPIPE_STREAM_TX_BATCH`,
 `YOUPIPE_FWD_BATCH`, `YOUPIPE_CLAIM_SCALE`), scheduler A/B vehicles
-(`YOUPIPE_POOL_SPIN_BUDGET`, `ONPOOL_HYBRID`), or niche single-shape
-switches (`YOUPIPE_SHARDED_TERM_ASYNC`) — promote one only with a
-measured per-workload story.
+(`YOUPIPE_POOL_SPIN_BUDGET`, `YOUPIPE_ONPOOL_HYBRID`), or niche single-shape
+switches (`YOUPIPE_SHARDED_TERM_ASYNC`) — plus the async-side batch caps and
+`YOUPIPE_RING_CACHE`, which have no per-pipeline tier either — promote one
+only with a measured per-workload story.
 
 - `with_sharded_terminal(bool)`: terminal fan-in channel shape (see
   [`YOUPIPE_SHARDED_TERM`](#youpipe_sharded_term-terminal-fan-in-sharding-streaming)).

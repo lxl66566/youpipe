@@ -158,12 +158,14 @@ impl ChainFloor {
 /// so the semantics are unchanged, only the depth.
 ///
 /// Resolution order: an explicitly-set `YOUPIPE_SHARD_DEPTH` env value
-/// shadows a value set here, which shadows the built-in default tier
-/// ([`ShardDepth::Off`] — the todo #48 A/B falsified the claim-cap
-/// promotion and the follow-up shape scan falsified every scoped auto
-/// tier (winners disagree on the depth; see `handoff`'s knob comment). Streaming-only, and read
-/// only by the sync/expand sharded terminal — the async flavour's
-/// per-item drain has no batch claims to amortize.
+/// shadows a value set here, which shadows the built-in tier
+/// ([`ShardDepth::Default`]: the expand fan-out terminal floors at 16 slots,
+/// every other terminal keeps the split depth — the todo #48 A/B falsified
+/// the claim-cap promotion and the follow-up shape scan falsified every
+/// scoped auto tier, the winners disagree on the depth; see `handoff`'s knob
+/// comment). Streaming-only, and read only by the sync/expand sharded
+/// terminal — the async flavour's per-item drain has no batch claims to
+/// amortize.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShardDepth {
     /// Floor each shard at the collector's batch claim cap

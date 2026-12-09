@@ -2,7 +2,7 @@
 
 ## Graph-engine DAG shapes (`graph_shapes`, 2026-10-22)
 
-First A/B of the `graph()` engine against its closest sibling, the streaming engine, plus DAG-only shape anchors. Same-binary knob (`YOUPIPE_GRAPH_VARIANT=graph|stream`), 5 per-id isolated interleaved rounds on the 32-core Linux box (spread < 8 % across rounds; the same shapes on the Windows dev box drifted ±30 % and even showed a phantom 2.5× chain gap that vanished on Linux, so the drift, not the engine, was responsible).
+First A/B of the `graph()` engine against its closest sibling, the streaming engine, plus DAG-only shape anchors. Same-binary interleaved A/B (`chain_*` rows run both engines in one binary), 5 per-id isolated interleaved rounds on the 32-core Linux box (spread < 8 % across rounds; the same shapes on the Windows dev box drifted ±30 % and even showed a phantom 2.5× chain gap that vanished on Linux, so the drift, not the engine, was responsible).
 
 | shape              | graph @1K | stream @1K | graph @100K | stream @100K |
 | ------------------ | --------- | ---------- | ----------- | ----------- |
