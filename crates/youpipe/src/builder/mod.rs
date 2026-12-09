@@ -23,8 +23,9 @@ pub use typed::{
 // builder carries) and the reducer wrappers so the scoped reduce/sum/count
 // terminals mirror `Pipe`'s.
 pub(crate) use typed::{
-    CountReducer, ExecOptions, OptionReducer, SumReducer, exec_setters, fused_collect_scoped,
-    fused_fold_scoped, fused_for_each_scoped, fused_reduce_scoped, fused_try_collect_scoped,
-    fused_try_fold_scoped, fused_try_reduce_scoped,
+    CountReducer, ExecOptions, OptionReducer, SumReducer, exec_setters, fused_collect_range_scoped,
+    fused_collect_scoped, fused_fold_range_scoped, fused_fold_scoped, fused_for_each_range_scoped,
+    fused_for_each_scoped, fused_reduce_range_scoped, fused_reduce_scoped,
+    fused_try_collect_scoped, fused_try_fold_scoped, fused_try_reduce_scoped,
 };
 pub(crate) use typed::{PanicSlot, floored_channel_capacity, record_panic, resume_stored_panic};

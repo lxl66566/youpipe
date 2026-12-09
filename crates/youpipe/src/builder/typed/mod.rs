@@ -5,8 +5,10 @@ mod stream;
 mod traits;
 
 pub(crate) use self::fused::{
-    ExecOptions, exec_setters, fused_collect_scoped, fused_fold_scoped, fused_for_each_scoped,
-    fused_reduce_scoped, fused_try_collect_scoped, fused_try_fold_scoped, fused_try_reduce_scoped,
+    ExecOptions, exec_setters, fused_collect_range_scoped, fused_collect_scoped,
+    fused_fold_range_scoped, fused_fold_scoped, fused_for_each_range_scoped, fused_for_each_scoped,
+    fused_reduce_range_scoped, fused_reduce_scoped, fused_try_collect_scoped,
+    fused_try_fold_scoped, fused_try_reduce_scoped,
 };
 // Lifecycle helpers shared with the graph engine (same panic-slot policy
 // and channel-capacity floor as the stream engine — one implementation so

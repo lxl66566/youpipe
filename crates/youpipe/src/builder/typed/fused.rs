@@ -1407,6 +1407,141 @@ where
     }
 }
 
+// ── Zero-materialization reduce core (`RangePipe`'s reduce terminals) ──
+//
+// The reduce tree folds items into per-leaf partials and combines them; it
+// never stores the input, so generating `base + i` inside the leaf removes the
+// materialized index `Vec` with no change to the tree or the publication
+// protocol (`ChunkSlots`, combined left-to-right by the driver).
+
+/// Generated-input reduce leaf: fold `base + start .. base + end` into one
+/// partial. No unwind guard — a generated item is never stored, so there is
+/// no input tail to drop (mirrors [`par_range_gen_leaf`]).
+fn reduce_gen_leaf<OP>(base: usize, start: usize, end: usize, op: &OP) -> OP::Acc
+where
+    OP: ReduceOp<usize>,
+{
+    let mut acc = op.identity();
+    for i in start..end {
+        acc = op.fold(acc, base + i);
+    }
+    acc
+}
+
+/// Generated-input twin of [`par_reduce_rec`]: same tree and combine order,
+/// leaves generate their items instead of reading a `Slots` input.
+fn par_reduce_gen_rec<OP>(
+    pool: &ComputePool,
+    base: usize,
+    op: &OP,
+    start: usize,
+    end: usize,
+    splits_left: usize,
+) -> OP::Acc
+where
+    OP: ReduceOp<usize>,
+{
+    if splits_left == 0 || end - start <= 1 {
+        return reduce_gen_leaf(base, start, end, op);
+    }
+    let mid = start + (end - start) / 2;
+    let (l, r) = pool.join(
+        || par_reduce_gen_rec(pool, base, op, start, mid, splits_left - 1),
+        || par_reduce_gen_rec(pool, base, op, mid, end, splits_left - 1),
+    );
+    op.combine(l, r)
+}
+
+/// Hybrid strategy for the generation reduce terminals — the
+/// [`ReduceStrategy`] counterpart over the `()` input handle.
+struct ReduceGenStrategy<'a, OP>
+where
+    OP: ReduceOp<usize>,
+{
+    /// Absolute value of the first generated item (the range's start).
+    base: usize,
+    op: &'a OP,
+    /// Per-chunk partial cells (see [`ChunkSlots`]).
+    slots: ChunkSlots<OP::Acc>,
+}
+
+impl<OP> HybridStrategy<()> for ReduceGenStrategy<'_, OP>
+where
+    OP: ReduceOp<usize>,
+{
+    type Failure = PanicPayload;
+
+    #[inline]
+    fn run_chunk(
+        &self,
+        pool: &ComputePool,
+        _input: &(),
+        start: usize,
+        end: usize,
+        splits: usize,
+    ) -> Result<(), PanicPayload> {
+        let acc = par_reduce_gen_rec(pool, self.base, self.op, start, end, splits);
+        self.slots.publish(start, acc);
+        Ok(())
+    }
+
+    #[inline]
+    fn run_sequential(&self, _input: &(), start: usize, end: usize) -> Result<(), PanicPayload> {
+        let acc = reduce_gen_leaf(self.base, start, end, self.op);
+        self.slots.publish(start, acc);
+        Ok(())
+    }
+
+    #[inline]
+    unsafe fn cleanup_success_chunk(&self, start: usize, _end: usize) {
+        // Drop this successful chunk's published partial so the caller can
+        // free the slot box without leaking accumulator state.
+        // SAFETY: dispatcher contract — successful publishers only.
+        unsafe { self.slots.drop_published(start) };
+    }
+}
+
+/// Drive the generation reduce core over a whole range, then combine the
+/// published chunk partials in input order — the generation twin of
+/// [`par_reduce`], with no input buffer on any path.
+///
+/// # Panics
+///
+/// Propagates any panic raised by `op` (published partials drop with the
+/// strategy).
+fn par_range_gen_reduce<OP>(
+    range: Range<usize>,
+    op: &OP,
+    plan: SplitPlan,
+    pool: &ComputePool,
+) -> OP::Acc
+where
+    OP: ReduceOp<usize>,
+{
+    let n = range.len();
+    debug_assert!(n > 0);
+    let num_threads = pool.num_workers();
+    let strategy = ReduceGenStrategy {
+        base: range.start,
+        op,
+        slots: ChunkSlots::new(n, hybrid_num_chunks(n, plan, num_threads)),
+    };
+    let result = hybrid_dispatch(
+        pool,
+        &(),
+        &ErasedStrategy::from(&strategy),
+        n,
+        plan,
+        num_threads,
+    )
+    .err();
+    if let Some(f) = result {
+        // Published partials were dropped by the strategy's cleanup hook.
+        resume_panic(f);
+    }
+    strategy.slots.combine(|l, r| op.combine(l, r))
+}
+
 // ── Zero-materialization filter collect ──
 //
 // `RangePipe::collect` on a `MAY_FILTER` chain used to materialize the
@@ -6924,6 +7059,150 @@ where
         TerminalPlan::Parallel(plan) => {
             let rop = FusedTryReduce(stages, FoldReducer { init, f, combine });
             par_reduce_try(items, &rop, plan, pool)
+        },
+    }
+}
+
+// ── pub(crate) scoped generated-index entry points ──
+//
+// Driven by `crate::scope::ScopedRangePipe` (`s.pipe_range(range)`). Same
+// dispatch logic and `'env` soundness invariant as the `fused_*_scoped`
+// entries above, but the input is a generated index range — the generation
+// cores run, so no input `Vec` exists (the whole point of `pipe_range`).
+
+/// `pub(crate)` entry point for the scoped generated-index `.collect()`.
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
+pub(crate) fn fused_collect_range_scoped<S>(
+    range: Range<usize>,
+    stages: S,
+    workload: Workload,
+    mode: FilterCollectMode,
+    pool: &ComputePool,
+) -> Vec<S::Output>
+where
+    S: FusedStage<usize> + Sync,
+    S::Output: Send,
+{
+    let n = range.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    match terminal_plan(n, workload, pool.num_workers()) {
+        TerminalPlan::Serial => serial_stage_collect(range, &stages),
+        TerminalPlan::Parallel(plan) => {
+            if S::MAY_FILTER {
+                fused_filter_gen_collect(range, &stages, plan.depth, pool, mode)
+            } else {
+                let op = FusedOp(stages);
+                par_range_gen_collect(range, &op, plan, pool)
+            }
+        },
+    }
+}
+
+/// `pub(crate)` entry point for the scoped generated-index `.for_each()`.
+/// `FusedSink::consume` dispatches on `MAY_FILTER`, so filter chains need no
+/// separate core.
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
+pub(crate) fn fused_for_each_range_scoped<S, F>(
+    range: Range<usize>,
+    stages: S,
+    f: F,
+    workload: Workload,
+    pool: &ComputePool,
+) where
+    S: FusedStage<usize> + Sync,
+    S::Output: Send,
+    F: Fn(S::Output) + Sync,
+{
+    let n = range.len();
+    if n == 0 {
+        return;
+    }
+    match terminal_plan(n, workload, pool.num_workers()) {
+        TerminalPlan::Serial => serial_stage_for_each(range, &stages, f),
+        TerminalPlan::Parallel(plan) => {
+            let op = FusedSink(stages, f);
+            par_range_gen_for_each(range, &op, plan, pool);
+        },
+    }
+}
+
+/// `pub(crate)` entry point for the scoped generated-index reduce terminals
+/// (`ScopedRangePipe::reduce` / `sum` / `count` / `min` / `max`).
+pub(crate) fn fused_reduce_range_scoped<S, R>(
+    range: Range<usize>,
+    stages: S,
+    reducer: R,
+    workload: Workload,
+    pool: &ComputePool,
+) -> R::Acc
+where
+    S: FusedStage<usize> + Sync,
+    S::Output: Send,
+    R: Reducer<S::Output>,
+{
+    let n = range.len();
+    if n == 0 {
+        return reducer.identity();
+    }
+    match terminal_plan(n, workload, pool.num_workers()) {
+        TerminalPlan::Serial => {
+            let mut acc = reducer.identity();
+            if S::MAY_FILTER {
+                for item in range {
+                    if let Some(o) = stages.apply(item) {
+                        acc = reducer.fold(acc, o);
+                    }
+                }
+            } else {
+                for item in range {
+                    acc = reducer.fold(acc, stages.apply_pure(item));
+                }
+            }
+            acc
+        },
+        TerminalPlan::Parallel(plan) => {
+            let rop = FusedReduce(stages, reducer);
+            par_range_gen_reduce(range, &rop, plan, pool)
+        },
+    }
+}
+
+/// `pub(crate)` entry point for the scoped generated-index fold terminal —
+/// the [`fused_reduce_range_scoped`] counterpart over a different accumulator
+/// type.
+pub(crate) fn fused_fold_range_scoped<S, A, F, C>(
+    range: Range<usize>,
+    stages: S,
+    init: A,
+    f: F,
+    combine: C,
+    workload: Workload,
+    pool: &ComputePool,
+) -> A
+where
+    S: FusedStage<usize> + Sync,
+    S::Output: Send,
+    A: Clone + Send + Sync,
+    F: Fn(A, S::Output) -> A + Sync,
+    C: Fn(A, A) -> A + Sync,
+{
+    match terminal_plan(range.len(), workload, pool.num_workers()) {
+        // The Serial arm covers the empty batch too (`n == 0` folds to
+        // `init`).
+        TerminalPlan::Serial => {
+            let mut acc = init;
+            for item in range {
+                if let Some(o) = stages.apply(item) {
+                    acc = f(acc, o);
+                }
+            }
+            acc
+        },
+        TerminalPlan::Parallel(plan) => {
+            let rop = FusedReduce(stages, FoldReducer { init, f, combine });
+            par_range_gen_reduce(range, &rop, plan, pool)
         },
     }
 }

@@ -103,7 +103,7 @@ pub use handoff::{
 #[cfg(feature = "tokio-runtime")]
 pub use runtime::TokioPool;
 pub use runtime::{AsyncRuntime, DefaultRuntime, NoRuntime};
-pub use scope::{PipelineScope, ScopedPipe, ScopedTryPipe, scope};
+pub use scope::{PipelineScope, ScopedPipe, ScopedRangePipe, ScopedTryPipe, scope};
 pub use state::{FenceBarrier, FenceMode, ReorderBuffer};
 pub use sync::{CancellationToken, RunOutcome};
 

@@ -272,6 +272,35 @@ fn main() {
                 ),
                 n,
             ))
+            // Scoped twin of the pair above as one interleaved `ab_pair`
+            // (`gen` = `s.pipe_range`, `input` = `s.pipe`): both arms run in
+            // this process on the same range, so the pair ratio isolates the
+            // materialization `ScopedPipe::pipe` pays without cross-process
+            // drift.
+            .ab_pair(common::elements(
+                tourbillon::ab_pair(
+                    &common::id("sync_lightweight_input_materialize/scope_range", size),
+                    || (),
+                    move |()| {
+                        let r: Vec<u64> = youpipe::scope(|s| {
+                            s.pipe_range(0..size)
+                                .map(|x: usize| black_box((x as u64).wrapping_add(1)))
+                                .collect()
+                        });
+                        black_box(r);
+                    },
+                    move |()| {
+                        let r: Vec<u64> = youpipe::scope(|s| {
+                            s.pipe(0..size)
+                                .map(|x: usize| black_box((x as u64).wrapping_add(1)))
+                                .collect()
+                        });
+                        black_box(r);
+                    },
+                )
+                .with_arm_names("gen", "input"),
+                n,
+            ))
             // Filter-chain twins of the pair above (todo #46): same map + a
             // keep-50 % predicate, so `range_input_filter` − `range_gen_filter`
             // isolates the input materialization the gen filter core removed

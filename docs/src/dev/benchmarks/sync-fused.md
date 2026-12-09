@@ -77,6 +77,19 @@ Same-binary knob A/B (`YOUPIPE_RANGE_GEN_FILTER` 0 vs 1, temporary, removed at l
 
 The removed share matches the 56–70 % attribution band of the no-filter owned calls (the filter twin keeps a survivor-sized output and the merge tree, so its absolute floor is higher). Controls: `range_gen` +0.3 %/−0.0 %, `range_input` +1.3 %/+0.2 %, `rayon_filter` ±2 % — no drift. Post-landing anchors: `range_gen_filter` @1M ≈ 357 µs / @4M ≈ 3.16 ms, vs `rayon_filter` 1.07 ms / 2.50 ms. Panic/drop accounting and the allocation proof are covered by `pipeline_integration.rs` (`test_pipe_range_filter_panic_drop_accounting`), `range_filter_wtc_panic.rs` (wtc walk) and `pipe_range_alloc.rs` (filter twin, 1 N-sized allocation).
 
+### Scoped twin (`s.pipe_range`, 2026-12-09): landed
+
+`PipelineScope::pipe` collected any input into a `Vec` on the calling thread, so the guide's recommended `scope(|s| s.pipe(0..n))` form paid the same serial iota fill the owned engine removed. `s.pipe_range(range)` drives the owned generation cores (collect, `for_each`, the filter-chain generation cores, and a generated reduce tree added for `reduce`/`fold`/`sum`/`count`/`min`/`max`) through the scoped `fused_*_scoped` dispatch, so closures keep the `'env` borrows and no input buffer exists. Registered as one in-process interleaved `ab_pair` (`gen` = `s.pipe_range`, `input` = `s.pipe` — the baseline arm is the unchanged materializing form) in the same group, size 1M/4M, `--no-resume`, `taskset 1-31`:
+
+| cell | `input` (solo) | `gen` (solo) | pair Δ | verdict |
+| ---- | -------------- | ------------ | ------ | ------- |
+| `scope_range/1M` | 591.6 µs | 175.1 µs | **−75.2 %** [±16 %] | improved |
+| `scope_range/4M` | 4.66 ms | 974 µs | **−79.4 %** [±42.8 %] | improved |
+
+A second fresh-process draw read −78.4 %/−80.3 % (solo 603/172 µs and 4.52/0.97 ms); `--confirm-draws 1` forced the confirmation redraw on the landing run (the cost-adaptive default skips it for a cheap-and-micro pair). The 4M interval is wide because the materialized arm rebuilds a fresh 32 MB buffer per iteration; the effect is 3.4–4.8× on every draw. Drift controls in the same runs: `borrowed_floor` 170–173 µs / 1.24–1.30 ms, `range_gen` 172–176 µs / 969–979 µs, `rayon_filter` 1.09–1.15 ms / 2.44–2.55 ms, all inside ±5 % across the three runs, while the owned materialized `range_input` itself swings ±10 % cross-process (the documented one-shot-cost caliber noise). `scope_range/gen` and `range_gen` agree within noise, i.e. the scoped dispatch adds nothing over the owned generation core.
+
+Allocation proof: `tests/scope_range_alloc.rs` counts N-sized allocations — 1 for `s.pipe_range(0..N).map(..).collect()` (the output buffer), 1 for the keep-all filter twin, 0 for `for_each`; the materialized `s.pipe(0..N)` twin reads 2 and 1 respectively. The generated reduce terminals allocate no output buffer at all. Equivalence with the materialized chain (map/filter/collect/reduce/sum/fold/for_each, non-zero range start, empty range, `try_map` transition) is covered by `tests/scope_range.rs`.
+
 ## Fallible `try_map().try_collect()` vs rayon (`try_collect`, borrowed input)
 
 When the chain has `MAY_FILTER == false`, `try_collect` uses the same zero-allocation index-based fast path as `collect`, pre-allocating the output buffer and writing at known indices instead of the `Vec`-merge fallback.

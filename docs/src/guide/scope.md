@@ -8,7 +8,8 @@ youpipe closures can borrow stack-local data concurrently — no `Arc`, no clone
 | --- | --- |
 | Input is a slice (`&[T]`), closures read items as `&T` | `pipe_ref(&slice)` |
 | Closures capture other stack-local data (lookup table, config) | `pipe_ref` if the input is a slice, otherwise `scope` |
-| Input is a range/iterator and closures capture non-`'static` data | `scope(\|s\| s.pipe(items)...)` |
+| Input is a range and closures capture non-`'static` data | `scope(\|s\| s.pipe_range(range)...)` |
+| Input is a non-range iterator and closures capture non-`'static` data | `scope(\|s\| s.pipe(items)...)` |
 
 ## `pipe_ref`: borrowed slices without `scope`
 
@@ -28,9 +29,9 @@ let suffixes: Vec<Option<usize>> = pipe_ref(&rows)
 
 ## `scope`: non-`'static` closures on any input
 
-`scope(|s| ...)` opens a context whose `s.pipe(items)` accepts closures
-borrowing the enclosing frame — use it when the input is *not* a slice
-(ranges, iterators) or you prefer the explicit scope:
+`scope(|s| ...)` opens a context whose builders accept closures borrowing the
+enclosing frame — use it when the input is *not* a slice (ranges, iterators)
+or you prefer the explicit scope:
 
 ```rust
 use youpipe::scope;
@@ -39,22 +40,50 @@ use youpipe::scope;
 let table: Vec<String> = (0..100).map(|i| format!("row-{i}")).collect();
 let factor = 7;
 let r: Vec<usize> = scope(|s| {
-    s.pipe(0..table.len())
+    s.pipe_range(0..table.len())
         .map(|i: usize| table[i].len() * factor)
         .collect()
 });
 ```
 
+`s.pipe(items)` remains the entry for any other iterator (it materializes the
+items into a `Vec` first).
+
 Passing `&table` (any `&[T]`) to `s.pipe` makes items flow as `&T`: the input
-allocation is one `Vec<&T>` of pointers, never a clone of `T`. Passing
-indices (`0..table.len()`) trades that for one `Vec<usize>` (8 B/item) and
-owned items. Either way the input buffer is filled on the calling thread
-before the parallel phase — the same materialization `pipe(0..n)` pays and the
-reason `pipe_range` exists for the owned engine (56–70 % of an owned
-range-input call at 1M/4M items, see [sync-fused](../dev/benchmarks/sync-fused.md)
-input materialization). The scoped engine has no generated-index entry point
-yet; on a slice, `pipe_ref` is the zero-input-allocation form (it reads the
-slice in place).
+allocation is one `Vec<&T>` of pointers, never a clone of `T`. Either form of
+`s.pipe` fills its input buffer on the calling thread before the parallel
+phase — the materialization the owned engine removes for index ranges.
+
+## `pipe_range`: generated indices without an input buffer
+
+`s.pipe_range(range)` is the scoped twin of the owned `pipe_range`:
+the item at index `i` is `range.start + i`, generated inside the parallel
+leaves, so no input `Vec` is allocated or serially filled. Use it whenever the
+input is an index range and the closures need to borrow the enclosing frame:
+
+```rust
+use youpipe::scope;
+
+// `table` and `factor` live on this stack frame; every worker borrows them.
+let table: Vec<u64> = (0..100u64).map(|i| i * 3).collect();
+let factor = 2u64;
+let r: Vec<u64> = scope(|s| {
+    s.pipe_range(0..table.len())
+        .map(|i: usize| table[i] * factor)
+        .collect()
+});
+assert_eq!(r.len(), 100);
+```
+
+Unlike the pointer `Vec` of `s.pipe(&slice)`, this pays no input allocation at
+all (also no `T` clone); on 1M/4M items it removes 75–79 % of a
+`s.pipe(0..n)` call (see [sync-fused](../dev/benchmarks/sync-fused.md) input
+materialization). The full terminal set is available (`.collect`, `.for_each`,
+`.reduce`/`.fold` and the `sum`/`count`/`min`/`max` conveniences);
+`.try_map(...)` transitions into the fallible scoped builder and materializes
+the indices, exactly like the owned `pipe_range`. There is no `pipe_ref`-shaped
+variant: a range carries no input data to borrow, and `'env` already lets every
+closure read surrounding stack locals.
 
 ## Fallible and side-effect variants
 

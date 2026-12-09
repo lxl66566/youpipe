@@ -1,10 +1,11 @@
-use std::marker::PhantomData;
+use std::{marker::PhantomData, ops::Range};
 
 use crate::builder::{
     CountReducer, ExecOptions, Filter, FusedStage, FusedTryStage, Identity, InfallibleChain,
     MapErr, OptionReducer, StageMarker, SumReducer, SyncMap, TryMap, exec_setters,
-    fused_collect_scoped, fused_fold_scoped, fused_for_each_scoped, fused_reduce_scoped,
-    fused_try_collect_scoped, fused_try_fold_scoped, fused_try_reduce_scoped,
+    fused_collect_range_scoped, fused_collect_scoped, fused_fold_range_scoped, fused_fold_scoped,
+    fused_for_each_range_scoped, fused_for_each_scoped, fused_reduce_range_scoped,
+    fused_reduce_scoped, fused_try_collect_scoped, fused_try_fold_scoped, fused_try_reduce_scoped,
 };
 
 /// Opens a scoped execution context for non-`'static` closures.
@@ -79,8 +80,8 @@ impl<'env> PipelineScope<'env> {
     /// form fills that input buffer on the calling thread before the parallel
     /// phase starts, exactly like [`pipe`](crate::pipe): 56–70 % of an owned
     /// range-input call at 1M/4M items (docs/src/dev/benchmarks/sync-fused.md,
-    /// input materialization). `pipe_range`'s generated-index form has no
-    /// scoped/borrowed twin.
+    /// input materialization). [`pipe_range`](Self::pipe_range) is the
+    /// generated-index form: no input `Vec`, no fill.
     pub fn pipe<I, It>(&self, items: It) -> ScopedPipe<'env, Identity, I, I>
     where
         It: IntoIterator<Item = I>,
@@ -88,6 +89,35 @@ impl<'env> PipelineScope<'env> {
     {
         ScopedPipe {
             items: items.into_iter().collect(),
+            stages: Identity,
+            exec: ExecOptions::default(),
+            _marker: PhantomData,
+        }
+    }
+
+    /// Start a scoped pipeline over a generated index range — the
+    /// [`crate::pipe_range`] twin for non-`'static` closures.
+    ///
+    /// The item at index `i` is `range.start + i`, generated inside the
+    /// parallel leaves: no input `Vec` is allocated or serially filled on the
+    /// calling thread. Closures may borrow the enclosing frame exactly like
+    /// [`pipe`](Self::pipe)'s.
+    ///
+    /// ```rust
+    /// # use youpipe::scope;
+    /// let table: Vec<u64> = (0..100u64).map(|i| i * 3).collect();
+    /// let factor = 2u64;
+    /// // `table` and `factor` live on this frame; every worker borrows them.
+    /// let r: Vec<u64> = scope(|s| {
+    ///     s.pipe_range(0..table.len())
+    ///         .map(|i: usize| table[i] * factor)
+    ///         .collect()
+    /// });
+    /// assert_eq!(r.len(), 100);
+    /// ```
+    pub fn pipe_range(&self, range: Range<usize>) -> ScopedRangePipe<'env, Identity, usize> {
+        ScopedRangePipe {
+            range,
             stages: Identity,
             exec: ExecOptions::default(),
             _marker: PhantomData,
@@ -245,6 +275,258 @@ impl<'env, S, I, O> ScopedPipe<'env, S, I, O> {
             exec: self.exec,
             _marker: PhantomData,
         }
+    }
+}
+
+/// The scoped, zero-materialization twin of [`crate::RangePipe`]: built by
+/// [`PipelineScope::pipe_range`], mirroring [`ScopedPipe`]'s stage chain and
+/// [`crate::RangePipe`]'s generated-index input.
+///
+/// Items are indices generated inside the parallel leaves, so no input `Vec`
+/// is allocated or serially filled on the calling thread (unlike
+/// `s.pipe(range)`, which materializes the range — see
+/// [`PipelineScope::pipe`]); closures may borrow the enclosing frame through
+/// the same `'env` bounds as [`ScopedPipe`].
+///
+/// The fallible [`try_map`](Self::try_map) transition mirrors
+/// [`crate::RangePipe::try_map`]: it materializes the indices into a
+/// [`ScopedTryPipe`] because the fallible terminals have no generation core.
+#[must_use = "a lazy pipeline: nothing runs until a terminal call"]
+pub struct ScopedRangePipe<'env, S = Identity, O = usize> {
+    range: Range<usize>,
+    stages: S,
+    /// Execution tuning — see [`crate::Pipe::with_config`].
+    exec: ExecOptions,
+    _marker: PhantomData<(&'env (), O)>,
+}
+
+impl<S, O> ScopedRangePipe<'_, S, O> {
+    exec_setters! {}
+}
+
+impl<'env, S, O> ScopedRangePipe<'env, S, O>
+where
+    S: StageMarker<usize, Output = O>,
+    O: Send,
+{
+    /// Append a synchronous map stage: `Fn(O) -> N`. The output type changes
+    /// to `N`; the input stays the generated index.
+    pub fn map<N>(
+        self,
+        f: impl Fn(O) -> N + Sync + 'env,
+    ) -> ScopedRangePipe<'env, SyncMap<S, impl Fn(O) -> N + Sync + 'env>, N>
+    where
+        N: Send,
+    {
+        ScopedRangePipe {
+            range: self.range,
+            stages: SyncMap {
+                prev: self.stages,
+                f,
+            },
+            exec: self.exec,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Append a filter stage.
+    pub fn filter(
+        self,
+        f: impl Fn(&O) -> bool + Sync + 'env,
+    ) -> ScopedRangePipe<'env, Filter<S, impl Fn(&O) -> bool + Sync + 'env>, O> {
+        ScopedRangePipe {
+            range: self.range,
+            stages: Filter {
+                prev: self.stages,
+                f,
+            },
+            exec: self.exec,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Enter a fallible chain — see [`ScopedPipe::try_map`]. The indices are
+    /// materialized here (at the builder call) because the fallible terminals
+    /// have no generation core; mirrors [`crate::RangePipe::try_map`].
+    #[allow(clippy::type_complexity)] // typestate builder return type — see `try_map`.
+    pub fn try_map<N, E>(
+        self,
+        f: impl Fn(O) -> Result<N, E> + Sync + 'env,
+    ) -> ScopedTryPipe<
+        'env,
+        TryMap<InfallibleChain<S, E>, impl Fn(O) -> Result<N, E> + Sync + 'env>,
+        usize,
+        N,
+        E,
+    >
+    where
+        S: FusedStage<usize, Output = O>,
+        N: Send,
+        E: Send + 'static,
+    {
+        ScopedTryPipe {
+            items: self.range.collect(),
+            stages: TryMap {
+                prev: InfallibleChain(self.stages, PhantomData),
+                f,
+            },
+            exec: self.exec,
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<S, O> ScopedRangePipe<'_, S, O>
+where
+    S: FusedStage<usize, Output = O> + Sync,
+    O: Send,
+{
+    /// Execute the fused pipeline over the generated indices and collect the
+    /// results — the generation core runs, so no input buffer exists. Filter
+    /// chains are honoured (their leaves generate the items too).
+    ///
+    /// # Panics
+    ///
+    /// Propagates any panic raised by the stage chain (after the leaves'
+    /// cleanup guards dropped all partial state).
+    pub fn collect(self) -> Vec<O> {
+        let exec = self.exec.resolve();
+        let pool = exec.as_pool();
+        fused_collect_range_scoped(
+            self.range,
+            self.stages,
+            self.exec.config.workload,
+            self.exec.config.filter_collect,
+            pool,
+        )
+    }
+
+    /// Execute the fused pipeline, applying `f` to each output for its side
+    /// effect — no input buffer, no output `Vec` (see
+    /// [`ScopedPipe::for_each`]). Filter stages are honoured.
+    ///
+    /// # Panics
+    ///
+    /// Propagates any panic raised by the stage chain or `f`.
+    pub fn for_each<F>(self, f: F)
+    where
+        F: Fn(O) + Sync,
+    {
+        let exec = self.exec.resolve();
+        let pool = exec.as_pool();
+        fused_for_each_range_scoped(self.range, self.stages, f, self.exec.config.workload, pool);
+    }
+
+    /// Execute the fused pipeline and reduce the outputs into a single value —
+    /// no output `Vec`, no input buffer (see [`ScopedPipe::reduce`] for the
+    /// associativity contract).
+    ///
+    /// # Panics
+    ///
+    /// Propagates any panic raised by the stage chain or `op`.
+    pub fn reduce<F>(self, op: F) -> Option<O>
+    where
+        F: Fn(O, O) -> O + Sync,
+    {
+        let exec = self.exec.resolve();
+        let pool = exec.as_pool();
+        fused_reduce_range_scoped(
+            self.range,
+            self.stages,
+            OptionReducer(op),
+            self.exec.config.workload,
+            pool,
+        )
+    }
+
+    /// Execute the fused pipeline, folding outputs into an accumulator of a
+    /// different type (see [`ScopedPipe::fold`]).
+    ///
+    /// # Panics
+    ///
+    /// Propagates any panic raised by the stage chain, `f` or `combine`.
+    pub fn fold<A, F, C>(self, init: A, f: F, combine: C) -> A
+    where
+        A: Clone + Send + Sync,
+        F: Fn(A, O) -> A + Sync,
+        C: Fn(A, A) -> A + Sync,
+    {
+        let exec = self.exec.resolve();
+        let pool = exec.as_pool();
+        fused_fold_range_scoped(
+            self.range,
+            self.stages,
+            init,
+            f,
+            combine,
+            self.exec.config.workload,
+            pool,
+        )
+    }
+
+    /// Execute the fused pipeline and sum the outputs (see
+    /// [`ScopedPipe::sum`]).
+    ///
+    /// # Panics
+    ///
+    /// Propagates any panic raised by the stage chain.
+    pub fn sum(self) -> O
+    where
+        O: std::iter::Sum + Send,
+    {
+        let exec = self.exec.resolve();
+        let pool = exec.as_pool();
+        fused_reduce_range_scoped(
+            self.range,
+            self.stages,
+            SumReducer(PhantomData),
+            self.exec.config.workload,
+            pool,
+        )
+    }
+
+    /// Execute the fused pipeline and count the outputs post-filter (see
+    /// [`ScopedPipe::count`]).
+    ///
+    /// # Panics
+    ///
+    /// Propagates any panic raised by the stage chain.
+    pub fn count(self) -> usize {
+        let exec = self.exec.resolve();
+        let pool = exec.as_pool();
+        fused_reduce_range_scoped(
+            self.range,
+            self.stages,
+            CountReducer,
+            self.exec.config.workload,
+            pool,
+        )
+    }
+
+    /// Execute the fused pipeline and return the minimum output (see
+    /// [`ScopedPipe::min`]).
+    ///
+    /// # Panics
+    ///
+    /// Propagates any panic raised by the stage chain.
+    pub fn min(self) -> Option<O>
+    where
+        O: Ord,
+    {
+        self.reduce(Ord::min)
+    }
+
+    /// Execute the fused pipeline and return the maximum output (see
+    /// [`ScopedPipe::max`]).
+    ///
+    /// # Panics
+    ///
+    /// Propagates any panic raised by the stage chain.
+    pub fn max(self) -> Option<O>
+    where
+        O: Ord,
+    {
+        self.reduce(Ord::max)
     }
 }
 

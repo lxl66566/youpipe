@@ -28,7 +28,7 @@ pub use crate::{
     handoff::{MpscReceiver, MpscSender, Receiver, Sender, async_channel, channel, mpsc_channel},
     pipe, pipe_range, pipe_ref,
     runtime::{AsyncRuntime, DefaultRuntime},
-    scope::{PipelineScope, ScopedPipe, ScopedTryPipe, scope},
+    scope::{PipelineScope, ScopedPipe, ScopedRangePipe, ScopedTryPipe, scope},
     state::{FenceBarrier, FenceMode, ReorderBuffer},
     stream,
     sync::{CancellationToken, RunOutcome},
