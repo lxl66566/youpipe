@@ -2,6 +2,107 @@
 
 **Default-policy changes after these tables.** The rounds below are A/B deltas of the tree they name, not today's absolute numbers: rows at `n` below 16K items predate the input-size-aware stage division (2026-12-09). See [README](README.md#default-policy-changes-after-these-tables); the @100K cells most verdicts rest on are cap-inert.
 
+## Data-plane re-attribution at 100K on the sharded terminal (2026-12-09, `ce4a5d7`)
+
+Re-measurement of the "Data-plane probes & true-streaming baseline" below on the current tree (sharded terminal on, `YOUPIPE_BATCH_RECV` at its default cap 64, tx batching `MixedOnly`, `YOUPIPE_CHAIN_FLOOR` irrelevant here — a pure-sync chain without a fence never floors). Shape: the `sharded_term/single_unordered_cheap/100000` row (one `.stage()` forced onto the streaming topology by a dormant cancel token, 32 granted workers, 32 x 8-slot SPSC shards), `hotpath-profile stream-engine 100000 100` (one process per scenario, `HOTPATH_OUTPUT_FORMAT=json-pretty`), two fast-mode draws plus the `foreach`/`ordered`/`expand` scenarios and the two knob comparators. Bare row today: **11.55 ms = 115.5 ns/item** (same-draw bench median, fingerprint `a2eef86`; earlier draws of the same row read 12.1–12.9 ms).
+
+Per-item split (draw A = 1.44 s process / 100 iters = 144 ns/item probed, draw B = 1.38 s / 138 ns; hotpath inflates absolute per-call cost and its `avg x calls` aggregates over-attribute the collector thread by ~17 % against its own 100 %-of-wall drain span, so read shares, not nanoseconds):
+
+| owner | probe | calls/item | avg | share of its thread/wall |
+| --- | --- | --- | --- | --- |
+| collector: terminal shard claim | `MpscReceiver::try_recv_batch` | 0.252 | 439–462 ns (p50 60 ns, p90 1.3 µs) | **80–81 % of the wall** (the collector thread owns 99 %) |
+| collector: anchor park | `MpscReceiver::recv` | 0.004–0.012 | 1.2–4.4 µs | 3.5 % (40 K anchors) … 35 % (116 K anchors), bimodal |
+| collector: 0-claim probe | `MpscReceiver::is_disconnected` | 0.126 | 8 ns | 0.7 % |
+| feeder: input-ring push | `SyncSender::send` (per-item tail) | 0.846 | 88 ns (p50 10) | 52–54 % of the feeder thread |
+| feeder: input-ring batch prefix | `SyncSender::try_send_batch` | 0.016 | 139–151 ns | 1.6 % |
+| worker: input claim | `SyncReceiver::try_recv_batch` | 0.506 | 148 ns (p50 80) | 2.4 % of the 32-thread worker budget |
+| worker: input anchor | `SyncReceiver::recv` | 0.0052 | 4.35 µs | 1.1 % |
+| worker: terminal batch send | `MpscSender::try_send_batch` | 0.506 | 18 ns | 0.2 % |
+| worker: terminal blocking send (park) | `MpscSender::send` | 0.190 | 21.9 µs | **90 % of the worker budget** (producers wait on their full shard) |
+| pool machinery | `no_work_found`+`sleep`+`find_work`+`steal` | — | — | 1.8 % of the worker budget |
+
+Comparator draws, same binary, runtime knobs on the same shape (100K): `YOUPIPE_SHARDED_TERM=0` (shared MPSC ring) **2.0x** the wall with the claim at 0.605 calls/item x 908 ns (p50 671 ns); `YOUPIPE_BATCH_RECV=0` per-item loops **2.8x** the wall at 1.00 `try_recv`/item x 206 ns. Sink isolation (`stream-engine-foreach`, closure sink): 125 ns/item vs 138–144 — the `Vec` sink is inside the noise of these two processes. Ordered (`stream-engine-ordered`): 156 ns/item, of which `ReorderBuffer::insert_into` 10 ns/call x 1.00 calls/item = 11 % of the drain (matches the recorded 10.2 %). Expand (`stream-engine-expand`, 2n payloads, new scenario): 15.4 ms / 60 iters = **77 ns per output item**, split as claim 80 %, anchor 46 %, feeder 51 % of its thread; its terminal shard is already the `Slots(16)` default, which shows as `MpscSender::send` braking at p50 30 ns instead of 28 µs.
+
+What changed against the 2026-09 baseline (957 ns/item probed, 365 unprobed, 1M items): the collector's `try_recv` went 551 ns p50 → **60 ns p50 / 8-item batched claim** (~5x the per-item delivery cost removed by the sharded + batched terminal), its 33 % anchor share fell to a bimodal 3.5–35 %, the feeder's 901 ns/item `send` (94 % of its thread) became a 0.85-call/item 88 ns tail push (52 %), and the workers' park split moved from 62 % terminal / 36 % input to **90 % terminal / 1 % input** — the producers now wait on their own shard, not on the crowded mid ring. The worker map/claim/deliver loop itself is pipelined below 3 % of the wall.
+
+The pacemaker is the terminal claim's **per-visit fixed cost**: the collector visits every shard per pass and each visit delivers only the shard's 8-slot run (0.25 claim calls/item, half of them the 0-claim that ends the per-shard loop), i.e. ~700 ns per ~8 items. That preamble is NOT the ring walk: the probe wraps the whole wrapper call, which bundles the claim's owed producer wake (`ChannelShared::try_recv_batch` = one ring claim + `senders.fire_n(n)`), and the wake is ~2/3 of it ([re-attribution below](#the-visit-cost-is-the-owed-producer-wake-2026-12-09-6f54d32); the ring walk itself is 1.5 % of the collector thread's cycles). The same draw's `workers2_cpu` control row (identical `cpu_work`, 2-worker pin) reads **2.19 ms vs `single_unordered_cpu`'s 12.13 ms** — per item 21.9 vs 115.5 ns — because two 128-slot shards amortize the same visit over the 64-item claim cap instead of over 8. The per-item transport cost therefore scales with the *granted worker count* (visits/pass), which is what the 2026-12-09 division's `ceil(n / 512)` rule sets: 2 workers at 1K (26.7 µs = 26.7 ns/item, matching the 2-worker 100K cell) but 32 at 100K. Every other dodge (`YOUPIPE_SHARD_DEPTH` Slots(16)/ClaimCap, chain-floor style aggregate lifts) is falsified — the depth tiers hand one racing producer a run the pass then walks past, so the depth cannot be the claim amplifier; the amortization needs fewer visits (fewer producers). A cheaper visit — the contiguous-run claim protocol this round filed as the other reopening condition — is falsified in the same section below (the per-visit cost is the owed unpark, which no claim protocol can remove), so the visit amortization stays bound to the worker count. Filed as todograph `stream-term-visit-amortization` and `stream-division-delivery-cap`; no code lever landed on this round because the one reachable candidate (skipping the redundant guaranteed-empty re-claim after a short claim, ~0.125 calls/item x ~25 ns = ~3 %) sits at the 2 % floor with a latency cost on the non-steady-state paths.
+
+Decision (2026-12-09, closing `stream-division-delivery-cap`): the division stays and the stage pin carries the cheap-stage case. The worker-count curve at a fixed topology (cheap stage: 2 workers 10.7 ns/item vs the 31-grant split's 84 @100K, 12.2 vs 63–110 @10K; ~1 µs/item: 16 workers 66 vs the split's 136, 480 at 2 workers) is in [streaming.md](streaming.md#worker-count-curve-at-a-fixed-topology-and-the-policy-it-decides-2026-12-09); guidance in [tuning.md](../../advanced/tuning.md#worker-budget-across-stages-streaming). The visit amortization (`stream-term-visit-amortization`) was the fork-side substitute for a smaller grant — it is falsified by the measurement below: the crowd's per-item cost is the owed producer unpark, so no cheaper visit exists and the grant is the only lever.
+
+Reproduce (one scenario per process; `taskset -c 1-31` under the machine lock):
+
+```sh
+for s in stream-engine stream-engine-foreach stream-engine-ordered; do
+  HOTPATH_OUTPUT_FORMAT=json-pretty HOTPATH_OUTPUT_PATH=/tmp/hp-$s.json \
+    ./target/release/hotpath-profile $s 100000 100
+done
+HOTPATH_OUTPUT_FORMAT=json-pretty HOTPATH_OUTPUT_PATH=/tmp/hp-expand.json \
+  ./target/release/hotpath-profile stream-engine-expand 100000 60
+YOUPIPE_SHARDED_TERM=0 ./target/release/hotpath-profile stream-engine 100000 100
+YOUPIPE_BATCH_RECV=0 ./target/release/hotpath-profile stream-engine 100000 100
+```
+
+The 100K rows are bimodal: both draws above landed in the fast mode (11.5–12.6 ms); a slow-mode draw is read off the same bench's `shared` arm and never from a single process.
+
+## The visit cost is the owed producer wake (2026-12-09, `6f54d32`)
+
+The section above attributes the 100K sharded terminal to `MpscReceiver::try_recv_batch` (80–81 % of the wall, 0.252 calls/item, half of them 0-claims) and calls the residue a "~700 ns per-visit preamble (stamp walk + cursor store)". One level in, that name is wrong for the measurement's scope: `ShardSet::drain_pass_batched` calls the youpipe wrapper, and `ChannelShared::try_recv_batch` is one ring claim **plus `senders.fire_n(n)`** — the registry pass that wakes the producers whose slots the claim freed. On this topology every shard's producer is parked on its own full 8-slot ring in the steady state (the worker budget reads 90 % inside `MpscSender::send`), so each visit owes exactly one unpark, and the probe's 700 ns is mostly that unpark.
+
+`perf record -F 4000 -g` on `sharded_term/single_unordered_cheap/100000/sharded` (`--no-ab`, `taskset -c 1-31`), reported per frame group on the collector thread that runs `drain_pass` (shares of that thread's cycles; the groups are nested frames, so read them as bands, and ~10 % of the samples stay on unresolved `[k]` addresses):
+
+| frame group | share |
+| --- | --- |
+| `Thread::unpark` → `futex_wake` syscall, entry/exit glue | 15–16 % |
+| kernel wakeup (`wake_up_q`, `try_to_wake_up`, `ttwu_queue_wakelist`, `select_task_rq_fair`, `futex_wake_mark`, `get_futex_key`, IPIs) | 14–18 % (+ the unresolved `[k]` band) |
+| `RegistryMulti::_fire_n` (mutex, queue pop, waker state checks) | 2.4 % |
+| `pop_batch` + `try_recv_batch` (8 stamp Acquire loads, 8 value moves, ONE `recv` cursor store) | **1.5 %** |
+| drain harness (`Vec::push`, `drain_pass` closures) | ~6 % |
+
+Cross-check on the whole process (`perf stat`, 6.4 M items): **1.71 M futex syscalls = 0.267/item**, i.e. one wake + one wait per 8-item visit, and 3.59 s of the process's 6.45 s CPU is system time (reproduced in a second fresh process: 1.71 M / 6.4 M, 3.6 s). The data plane's steady state is the park/wake protocol; the ring ops around it are noise — the MPMC input ring's `pop_batch` (0.506 calls/item, a stamp walk plus a head CAS) is 5.3 % of the process's cycles, while the collector's 0.126 calls/item store-based `pop_batch` is 1.5 % of one thread that itself owns 15 % of them.
+
+Verdict for todograph `stream-term-visit-amortization`: a cheaper visit cannot pay. The claim's cost is one owed `futex_wake` plus its kernel wakeup per shard per pass, not the stamp walk — removing the walk entirely (a contiguous-run claim is only sound on the SPSC ring, whose tail store is the publication; the MPSC ring claims the tail *before* writing the value, so its stamp is the only readiness signal, see [dead-ends.md](../dead-ends.md)) recovers ≤2 % of the collector thread, i.e. well under 1 ns/item of the 115.5 ns/item cell. The visit count itself is the worker-grant question, closed by the division decision above. Probe lesson (same family as the P-6 and bridge-park calibers): `ChannelShared::try_recv_batch`'s guard spans the wake pass, so a `try_recv_batch` probe may never be read as a ring cost — the fork's `pop_batch` needs its own probe (or perf) to carry one.
+
+Reproduce:
+
+```sh
+BENCH=./target/release/build/youpipe/*/out/sharded_term-*
+perf record -F 4000 -g -o /tmp/hp-sharded.data $BENCH \
+  sharded_term/single_unordered_cheap/100000/sharded --no-ab --max-time 10s --quiet
+perf report -i /tmp/hp-sharded.data --stdio --comm sharded_term-02 --sort symbol -g none
+perf stat -e cycles,syscalls:sys_enter_futex $BENCH \
+  sharded_term/single_unordered_cheap/100000/sharded --no-ab --max-time 5s --quiet --json /tmp/sh.json
+```
+
+## The per-visit wake count amortizes with the shard depth; the wall does not (2026-12-09)
+
+Follow-up to the section above: one ring-full→empty cycle owes exactly one producer wake and one producer wait, and a cycle carries the shard depth of items, so items-per-wake is the only remaining amortization lever. `perf stat -e syscalls:sys_enter_futex` on `sharded_term/single_unordered_cheap/100000/sharded` (`--no-ab --no-resume --max-time 5s`, one fresh process per depth, `taskset -c 1-31`) reads the expected 1/depth law — 8-deep shards (default, 31 workers): 6.69 M syscalls in a 3.29 s process ≈ **0.26/item**; `YOUPIPE_SHARD_DEPTH=16`: 679 K in 0.81 s ≈ **0.10/item**; `=1` (the `ClaimCap` 64-slot tier): 438 K in 1.29 s ≈ **0.061/item**.
+
+The wall does not follow. Same rows, same process sizes: **12.82 ms** (8-deep), **11.62 ms** (16-deep, −9.4 %), **18.01 ms** (64-deep, +40.4 %) — a 4.3x lower wake count reads 40 % slower, reproducing the 2026-11-08 `ClaimCap` A/B (+43…+53 %) from the syscall side. A same-binary replay interleave (base `YOUPIPE_SHARD_DEPTH=0`, candidate `=16`, `--no-ab --no-resume --precision 2 --min-samples 32 --max-time 20s --confirm-draws 2`, `--track-env YOUPIPE_SHARD_DEPTH`) confirms the direction on the target row: `single_unordered_cheap/100000/sharded` **+31.2 % [±6.0] regressed** (32 pairs) with the inert `shared` arm at −1.6 %, `multi2_cpu/100000/sharded` unchanged (+0.05 %), and `single_unordered_cheap/10000/sharded` −13.5 % (that cell's lift is 12→16 slots, a third of the 100K cell's 8→16). The collector's unpark/kernel-wakeup share is therefore not collectable through the shard depth: the shallow cap's counter-term (it bounds producer runaway and keeps the round-robin pass balanced, see `handoff`'s `SHARD_DEPTH` comment) outweighs the removed wakes. The 100K rows are bimodal, so the single-draw −9.4 % above is not a landing.
+
+Wake-attribution consequences, against the code paths:
+
+- No batched multi-shard wake exists to be had. The parked producer's wake target is `ThinWaker::Blocking(thread::Thread)` (`waker.rs`), fired as `Thread::unpark`, i.e. one `futex_wake` on a per-thread park token; the sharded terminal's one-sender-per-shard contract keeps every producer on its own token. One futex wake cannot release waiters on several tokens, and a shared-address park would be a fork-side protocol change.
+- "Wake only a parked producer" is already the `_fire_n` fast path (`waker_registry.rs`): the `MULTI_EMPTY` snapshot returns before the registry lock and before any wake when no waiter is committed. The producer's own wait is a futex on its own thread, off the collector's critical path.
+- A producer-side cadence cannot substitute for the wake. The producer's park dwell is one collector pass — 21.9 µs, the measured `MpscSender::send` average, times 1.5 parks per 8-item visit — so a spin budget shorter than a pass misses the free-space event, and one that covers it burns ~2.75 µs of worker core per item against the collector's 115.5 ns/item.
+
+Reproduce:
+
+```sh
+BENCH=./target/release/build/youpipe/*/out/sharded_term-*
+for d in 0 16 1; do
+  YOUPIPE_SHARD_DEPTH=$d perf stat -e syscalls:sys_enter_futex $BENCH \
+    sharded_term/single_unordered_cheap/100000/sharded --no-ab --no-resume --max-time 5s --quiet \
+    --json /tmp/sh-$d.json
+done
+YOUPIPE_SHARD_DEPTH=0 $BENCH sharded_term/ --skip heavy --no-ab --no-resume \
+  --precision 2 --min-samples 32 --max-time 20s --confirm-draws 2 \
+  --track-env YOUPIPE_SHARD_DEPTH --json /tmp/base.json
+YOUPIPE_SHARD_DEPTH=0 $BENCH sharded_term/ --skip heavy --no-ab --no-resume \
+  --precision 2 --min-samples 32 --max-time 20s --confirm-draws 2 \
+  --track-env YOUPIPE_SHARD_DEPTH --compare <fingerprint of /tmp/base.json> \
+  --worker-env YOUPIPE_SHARD_DEPTH=16
+```
+
 ## hotpath instrumentation round (2026-09)
 
 With the `hotpath-profile` binary of `crates/youpipe-bench` (p50 percentiles over `HOTPATH_OUTPUT_FORMAT=json` reports; p50 is the noise-robust statistic, and raw call counts from hotpath are approximate under load because its per-thread batch queue drops events):

@@ -26,6 +26,14 @@ See [tuning](tuning.md#worker-budget-across-stages-streaming) for why (a
 granted worker's ring contention is linear in the grant and unamortizable on
 a small input).
 
+Above 16K items the cap is inert and an unpinned stage gets its full equal
+split, which is not always the right grant either: the same split costs a
+cheap stage 5–9x its optimum and a ~1 µs stage 2x its optimum. Pin by
+per-item cost there — `workers(2)` for cheap stages, `workers(16)` around
+1 µs/item, the division for a few µs and up. Measured worker-count table:
+[tuning](tuning.md#worker-budget-across-stages-streaming) and the source
+readings in [dev/benchmarks](../dev/benchmarks/streaming.md#worker-count-curve-at-a-fixed-topology-and-the-policy-it-decides-2026-12-09).
+
 Async stages have no such division: `io_concurrency` (default 128) is the
 in-flight admission bound, and the driver fan-out is already
 `min(io_concurrency, async_workers)`, so it spawns no per-item tasks and a

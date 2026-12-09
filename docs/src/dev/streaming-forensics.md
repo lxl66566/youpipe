@@ -135,6 +135,29 @@ The on side's **maximum sits below the off side's median** at 200K — the bista
 
 Landed: default on, `"0"` recovers the per-item loop (`handoff::fwd_batch_enabled`). `YOUPIPE_SPIN_ANCHOR` keeps its role as the escape for the shapes the two defaults exclude (`Barrier` fences with pinned buffers, residual sightings); todo #28 closed.
 
+## `async0_cheap`: per-process CPU-geometry mode (2026-12-09)
+
+The 2026-12-09 posture read left one cell unnumbered — `sharded_term_async/async0_cheap` @1K bimodal 62–176 µs, @10K 1.46–2.30 ms — because two of three interleaved session draws landed in a slow mode. Every other async row resolved. `async0` is the async-only chain (`stream(..).stage_async(f)`, no sync prefix): the feeder ring is consumed by the drivers directly and its only stage IS the terminal.
+
+The mode is per process, not per run and not data-dependent.
+
+- Fresh-process draws of the group pass (`--no-resume --min-samples 8 --max-time 2s --precision 5`, unpinned on the 32-core box, 13 processes): 11 @1K read 55.3–63.8 µs, 2 read 151.5 / 172.7 µs; @10K all 13 read 1.43–1.58 ms; @100K all 13 read 13.9–14.3 ms. The 95 % CIs inside a draw are tight (e.g. `176.7 µs [166.9..178.5]`), so one process holds one mode end to end, and the two slow processes were fast on `async1_*` in the same pass.
+- Filtered single-id draws (5 processes, same budget) never took the slow mode, so the mode is not an id-order or group-pass artifact.
+- A temporary per-run probe of the same chain in one process (400 runs/fresh process, `perrun-probe` phases plus the calling thread's `CLOCK_THREAD_CPUTIME_ID` and `getrusage(RUSAGE_SELF)`) reproduces it at run level: process run-medians 44.0 / 46.4 / 241.3 µs at n=1000. The whole distribution shifts with the median (p25 203 µs p90 294 µs in the slow process), and `setup` (admission + ring build + inline feed + driver submission) inflates with it (9.1/9.4 µs fast vs 29.8 µs slow) — so the mode is a whole-process execution rate, not one phase's pathology. The drain is the mass either way (34.4 µs of a 46.4 µs run fast, 211.7 of 241.3 slow).
+- The calling thread is not starved: its own CPU time tracks the inflated wall (thread-CPU/wall median 0.57–0.63 in both modes; 36 → 117 µs of thread CPU against 61 → 204 µs of wall), i.e. the degraded mode burns 2–3× the CPU per item instead of losing scheduling share. Process-wide `ru_utime` deltas are useless at this scale (tick-quantized, 1–2 µs reported for 100 µs runs).
+
+CPU geometry, not the chain, sets the mode. The async stage's driver fan-out is `min(io_concurrency, runtime parallelism)`, so at the default 32 workers the shape runs 32 instant-future driver tasks plus the collector thread — 33 CPU-bound threads on this box's 16 physical cores (2 SMT threads per core, siblings `i`+`i+16`). One worker per physical core removes the mode outright:
+
+| geometry (n=1000, 400 runs/fresh process) | run-median | run p90 |
+| --- | --- | --- |
+| default 32 workers, unpinned (`taskset 0-31`) | 44.0 / 46.4 / 241.3 µs | 101.6 / 112.7 / 293.8 µs |
+| 32 workers, `taskset 0-15` (2 per physical core) | 105.9 / 44.8 / 89.2 µs | 174.5 / 57.2 / 149.2 µs |
+| 16 workers (`with_async_workers(16)`), `taskset 0-15` (1 per physical core) | 45.1 / 48.3 / 48.4 µs | 55.3 / 121.9 / 111.8 µs |
+
+With the same 32 drivers, pinning to 16 distinct physical cores still reaches 44.8 µs in one of three processes — so the driver count alone is not the lever at 1K, the placement is (the third process of that side reads 105.9 µs, i.e. two and three threads per physical core are both reachable at 32 drivers). At n=10000 the same probe reads 1436.9–1566.1 µs at the default geometry against 754.8–770.4 µs at 16 workers on 16 physical cores, but there the fan-out also halves (32 → 16 drivers on the one shared terminal ring), so that side confounds placement with producer contention; the 10K mode is therefore not attributed.
+
+Reading protocol for the posture table: this is the `channel_bench` class of mode ([benchmarks/README.md](benchmarks/README.md) "Measurement hygiene") — a placement lottery of the *(thread count, physical core count)* pair, not a data or seed property, so a median over three session draws mixes two modes. Read the row from fresh-process draws and take the fast-mode band, and treat any draw whose 1K cell is ≳2× the others as a degraded-geometry draw (it is also identifiable by `async1_*` staying at its normal 88–91 µs in the same process). `bench-full.sh` pins `channel_bench` to `CHANNEL_CPUS` for exactly this reason; the async family has no such pin. Residual, not measured here: the 10K cell's recorded 2.30 ms edge did not recur in 13 draws, and the 16-worker geometry reads 0.75 ms — below the recorded 1.46 ms fast edge — which is a fan-out question (`io_concurrency` admission vs driver count) rather than a placement one; tracked as `async-driver-fanout-geometry`.
+
 ## Stream-side hang stakeout: negative; async panic-swallow race caught (2026-10-25)
 
 Bounded reproduction attempt for todo #14's residual — the 2026-09-28 occurrence (the full `pipeline_integration` binary under the default parallel harness: 107 threads in futex, 0 CPU for 13 min). Harness `perf/verify/hang-stakeout.sh` (landed with this round): fresh process per pass over the whole 114-test binary, harness defaults (`--test-threads` = 32), every `YOUPIPE_*` knob off (the occurrence ran defaults), release built with debuginfo (`CARGO_PROFILE_RELEASE_DEBUG=true`, so a gdb dump symbolizes) plus the dev profile (opt-level 3 + debug assertions — the plain-`cargo-test` context of the sighting), watchdog 20 s = 5× the 2 s calibration max. Trip policy: sample `/proc/<pid>/stat` utime+stime 3 s apart; a 0-tick delta (the occurrence's signature) triggers `gdb thread apply all bt` + task-state dumps before the SIGKILL.

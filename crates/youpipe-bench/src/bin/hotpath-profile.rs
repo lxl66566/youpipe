@@ -19,6 +19,7 @@
 //! cargo run --release -p youpipe-bench --bin hotpath-profile --features hotpath -- stream-engine-ordered-straggler 200000 10
 //! cargo run --release -p youpipe-bench --bin hotpath-profile --features hotpath -- stream-engine-foreach 1000000 20
 //! cargo run --release -p youpipe-bench --bin hotpath-profile --features hotpath -- stream-engine-fence 1000000 5
+//! cargo run --release -p youpipe-bench --bin hotpath-profile --features hotpath -- stream-engine-expand 1000000 10
 //! cargo run --release -p youpipe-bench --bin hotpath-profile --features hotpath -- stream-engine-async 1000000 10
 //!
 //! # graph engine, async data plane (see run_graph_fanin_async):
@@ -105,6 +106,10 @@ fn main() {
         Some("stream-engine-fence") => {
             let (size, iters) = size_iters(&args, 1_000_000, 5);
             run_stream_engine_fence(size, iters);
+        },
+        Some("stream-engine-expand") => {
+            let (size, iters) = size_iters(&args, 1_000_000, 10);
+            run_stream_engine_expand(size, iters);
         },
         Some("stream-engine-async") => {
             let (size, iters) = size_iters(&args, 1_000_000, 10);
@@ -268,6 +273,28 @@ fn run_stream_engine_foreach(size: usize, iters: usize) {
         black_box(sum);
     }
     println!("ran stream-engine-foreach size={size} iters={iters}");
+}
+
+/// Expand-terminal variant of [`run_stream_engine`]: one input fans out to
+/// two outputs (the `expand_cheap` caliber), so the terminal channel carries
+/// `2n` items through the per-worker shard rings and the shared scratch is
+/// flushed per fan-out burst.
+fn run_stream_engine_expand(size: usize, iters: usize) {
+    let token = CancellationToken::new();
+    let data: Vec<u64> = (0..size as u64).collect();
+    for _ in 0..iters {
+        let v = data.clone();
+        let out: Vec<u64> = v
+            .stream()
+            .with_cancel(token.clone())
+            .expand_emit(|x: u64, out: &mut Vec<u64>| {
+                out.push(black_box(x));
+                out.push(black_box(x.wrapping_add(1)));
+            })
+            .run();
+        black_box(out);
+    }
+    println!("ran stream-engine-expand size={size} iters={iters}");
 }
 
 /// Fence (Chunked) chain variant of [`run_stream_engine`]: sync stage →

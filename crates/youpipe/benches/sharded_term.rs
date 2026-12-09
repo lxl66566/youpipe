@@ -30,7 +30,23 @@
 //!
 //! `cheap` (x+1) is the primary read: with near-zero per-item CPU the channel handoff dominates and
 //! the fan-in shape is directly visible; `cpu` (50 mul-adds) shows whether the effect survives
-//! realistic stages.
+//! realistic stages; `heavy` (~1 µs/item) and `heavy4` (~4 µs/item) are the other end of the
+//! worker-count trade, where the stage's own parallelism outweighs the per-worker transport
+//! cadence.
+//!
+//! `YOUPIPE_BENCH_STAGE_WORKERS=w` pins the `single_unordered_*` rows' stage to `w` workers
+//! instead of the default input-size-aware division, sampling the worker curve at a fixed topology
+//! (the docs guidance in `advanced/tuning.md` "Worker budget across stages"). `31` is the equal
+//! split a >16K run gets; `32` pins exceed the pool's lease once the feeder slot is reserved and
+//! fall back to dedicated threads, so it is not a valid anchor:
+//!
+//! ```sh
+//! for w in 1 2 4 8 16 24 31; do
+//!   YOUPIPE_BENCH_STAGE_WORKERS=$w cargo bench -p youpipe --bench sharded_term -- \
+//!     'single_unordered_' --track-env YOUPIPE_BENCH_STAGE_WORKERS \
+//!     --no-resume --json /tmp/curve_w$w.json
+//! done
+//! ```
 
 mod common;
 
@@ -49,8 +65,44 @@ fn cpu_work(x: u64) -> u64 {
     r
 }
 
+/// Per-item CPU cost at the heavy end of the worker-count trade: 200x `cpu_work`, ~1 µs/item at
+/// the folded recurrence's ~0.095 ns/iter (see "LLVM folds constant-iteration CPU work" in
+/// `dev/benchmarks/attribution.md`).
+fn heavy_work(x: u64) -> u64 {
+    let mut r = x;
+    for _ in 0..10_000 {
+        r = r.wrapping_mul(7).wrapping_add(13);
+    }
+    r
+}
+
+/// 4x `heavy_work` (~4 µs/item): the grant-dominated end of the same trade.
+fn heavy4_work(x: u64) -> u64 {
+    let mut r = x;
+    for _ in 0..40_000 {
+        r = r.wrapping_mul(7).wrapping_add(13);
+    }
+    r
+}
+
 fn bump(x: u64) -> u64 {
     bb(x.wrapping_add(1))
+}
+
+/// `YOUPIPE_BENCH_STAGE_WORKERS`: worker pin for the `single_unordered_*` rows' stage, `None`
+/// (unset or `0`) = the default division. Resolved once per process; `--track-env` keeps the draws
+/// apart.
+fn stage_options() -> SyncStageOptions {
+    static PIN: LazyLock<Option<usize>> = LazyLock::new(|| {
+        std::env::var("YOUPIPE_BENCH_STAGE_WORKERS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|&w| w > 0)
+    });
+    match *PIN {
+        Some(w) => SyncStageOptions::new().workers(w),
+        None => SyncStageOptions::new(),
+    }
 }
 
 /// Never cancelled: `with_cancel` only forces the streaming topology (fused
@@ -61,6 +113,8 @@ static CANCEL: LazyLock<CancellationToken> = LazyLock::new(CancellationToken::ne
 enum Shape {
     SingleUnorderedCheap,
     SingleUnorderedCpu,
+    SingleUnorderedHeavy,
+    SingleUnorderedHeavy4,
     SingleOrderedCpu,
     Multi2Cpu,
     Multi2Cheap,
@@ -78,6 +132,8 @@ impl Shape {
         match self {
             Self::SingleUnorderedCheap => "single_unordered_cheap",
             Self::SingleUnorderedCpu => "single_unordered_cpu",
+            Self::SingleUnorderedHeavy => "single_unordered_heavy",
+            Self::SingleUnorderedHeavy4 => "single_unordered_heavy4",
             Self::SingleOrderedCpu => "single_ordered_cpu",
             Self::Multi2Cpu => "multi2_cpu",
             Self::Multi2Cheap => "multi2_cheap",
@@ -92,9 +148,11 @@ impl Shape {
     }
 }
 
-const SHAPES: [Shape; 12] = [
+const SHAPES: [Shape; 14] = [
     Shape::SingleUnorderedCheap,
     Shape::SingleUnorderedCpu,
+    Shape::SingleUnorderedHeavy,
+    Shape::SingleUnorderedHeavy4,
     Shape::SingleOrderedCpu,
     Shape::Multi2Cpu,
     Shape::Multi2Cheap,
@@ -112,8 +170,16 @@ fn run(shape: Shape, v: Vec<u64>, sharded: bool) -> Vec<u64> {
         .with_cancel(CANCEL.clone())
         .with_sharded_terminal(sharded);
     match shape {
-        Shape::SingleUnorderedCheap => s.stage(bump).run(),
-        Shape::SingleUnorderedCpu => s.stage(|x: u64| bb(cpu_work(x))).run(),
+        Shape::SingleUnorderedCheap => s.stage_with(stage_options(), bump).run(),
+        Shape::SingleUnorderedCpu => s
+            .stage_with(stage_options(), |x: u64| bb(cpu_work(x)))
+            .run(),
+        Shape::SingleUnorderedHeavy => s
+            .stage_with(stage_options(), |x: u64| bb(heavy_work(x)))
+            .run(),
+        Shape::SingleUnorderedHeavy4 => s
+            .stage_with(stage_options(), |x: u64| bb(heavy4_work(x)))
+            .run(),
         Shape::SingleOrderedCpu => s.stage(|x: u64| bb(cpu_work(x))).ordered().run(),
         Shape::Multi2Cpu => s.stage(|x: u64| bb(cpu_work(x))).stage(bump).run(),
         Shape::Multi2Cheap => s.stage(bump).stage(bump).run(),

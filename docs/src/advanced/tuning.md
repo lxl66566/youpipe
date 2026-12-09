@@ -361,8 +361,40 @@ large runs keep the pool's division unchanged. A per-stage
 `SyncStageOptions::workers` pin is never capped by it; a
 `with_compute_workers` pin only sets the budget the division draws from, so
 an unpinned stage still gets `min(share, ceil(n / 512))`.
-Pin `workers` when you know a stage's per-item cost is high enough that more
-workers pay off below that size.
+
+Pin `workers` by the stage's **per-item cost**, not by `n`. A granted
+worker's claim cadence costs ~7 ns per item, so on a stage that does almost
+nothing per item the grant is pure overhead, while a stage that does real
+work needs the crowd. Measured at a fixed topology (the `sharded_term`
+bench's `YOUPIPE_BENCH_STAGE_WORKERS` vehicle, 2026-12-09; full table in
+[dev/benchmarks](../dev/benchmarks/streaming.md#worker-count-curve-at-a-fixed-topology-and-the-policy-it-decides-2026-12-09)):
+
+| stage cost | 1K | 10K | 100K |
+| --- | --- | --- | --- |
+| cheap (≪ 100 ns/item) | division already grants 2: 25 ns/item (1 worker: 19) | `workers(2)`: 12 ns/item (16–31 workers: 63–137) | `workers(2)`: 10.7 ns/item (the 31-grant split: 84) |
+| ~1 µs/item | — | — | `workers(16)`: 66 ns/item (2-worker: 480, split: 136) |
+| ~4 µs/item | — | — | `workers(24)`: 167 ns/item (split: 185) |
+
+So: pin a cheap stage to 2 workers (5–9x at 10K, 7.9x at 100K), pin a ~1 µs
+stage to 16 (the split's full crowd costs it 2x), and leave stages of a few
+µs and up on the division — the crowd's ~60–135 ns/item penalty is what the
+grant adds on top of the work, so its relative cost falls as the per-item
+cost rises (10% at 3.8 µs/item). No single grant serves cheap and heavy at
+the same `n`, which is why the division does not try (see
+[dev/streaming](../dev/streaming.md#default-division-one-worker-per-512-items-2026-12-09)).
+The pins only apply to chains that build channels: a pure-sync single-stage
+chain runs the fused pass-through, where no division or stage worker exists.
+
+```rust
+use youpipe::prelude::*;
+
+// Cheap stage on a channel-building chain: two workers beat the crowd.
+let r: Vec<u64> = (0..100_000).stream()
+    .with_cancel(CancellationToken::new())
+    .stage_with(SyncStageOptions::new().workers(2), |x: u64| x + 1)
+    .stage(|x: u64| crunch(x))
+    .run();
+```
 
 ```rust
 use youpipe::prelude::*;

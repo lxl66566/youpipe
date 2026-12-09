@@ -178,6 +178,15 @@ pub(crate) fn graph_ring_recycle_enabled() -> bool {
 // and @1K flat-to-regressive), so no compiled predicate covers the
 // surface. Depth stays a per-shape opt-in. Readings in docs
 // benchmarks/streaming.md "Sharded-terminal shard depth".
+//
+// Re-measured 2026-12-09 against the visit's owed producer wake (a ring
+// cycle is one wake plus one wait and carries the shard depth of
+// items): the wake count does amortize with the floor (0.26 / 0.10 /
+// 0.061 futex syscalls per item at 8 / 16 / 64 slots) while the wall
+// does not (16 slots +31 % @100K on the single-stage cell, 64 slots
+// +40 %), so the depth cannot collect the collector's unpark share;
+// readings in docs benchmarks/attribution.md "The per-visit wake count
+// amortizes with the shard depth".
 static SHARD_DEPTH: std::sync::OnceLock<Option<ShardDepth>> = std::sync::OnceLock::new();
 
 /// Env tier of the shard-depth knob: `None` = unset (the config tier

@@ -20,6 +20,14 @@ let r: Vec<u64> = (0..1000).stream()
 | `.stage(f)` | work-stealing compute pool | sync CPU work |
 | `.stage_async(f)` | tokio runtime, up to `io_concurrency` items in flight | IO whose waits `.await` (yield the thread) |
 
+A stage's worker grant follows its per-item cost, not the input size, once the
+input is large enough for the size-aware division to be inert (16K items and
+up): a granted worker's claim cadence costs ~7 ns per item, so a cheap stage
+on a channel-building chain is up to 8x faster pinned to two workers
+(`.stage_with(SyncStageOptions::new().workers(2), f)`) while a stage doing
+microseconds of work per item wants the crowd. Measured table and escape
+hatch: [tuning](../advanced/tuning.md#worker-budget-across-stages-streaming).
+
 Do not put thread-blocking work (`std::thread::sleep`, blocking file IO)
 inside `.stage_async` — it stalls a runtime worker. Use `.stage()` with an
 oversized pool instead ([pools](../advanced/pools.md)).

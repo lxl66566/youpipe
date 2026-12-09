@@ -24,7 +24,7 @@ Every row below is a streaming topology, so every one carries the input-size-awa
 | `sharded_term_async/async1_cheap` | 89.2 µs | 1.42 ms | 16.01 ms |
 | `sharded_term_async/async1_cpu` | 88.2 µs | 1.47 ms | 16.42 ms |
 | `sharded_term_async/async1_ordered_cpu` | 88.9 µs | 1.53 ms | 17.06 ms |
-| `sharded_term_async/async0_cheap` (feeder-only control) | bimodal (62–176 µs) | bimodal (1.46–2.30 ms) | 14.16 ms |
+| `sharded_term_async/async0_cheap` (feeder-only control) | 60.1 µs | 1.49 ms | 14.16 ms |
 
 Readings, against the landing records rather than against the historical tables:
 
@@ -32,7 +32,7 @@ Readings, against the landing records rather than against the historical tables:
 - 10K is the partial band the landing recorded: `single_unordered_cheap` 942 µs against 885.6 µs there, i.e. inside the family's cross-session drift. The division gives 20 workers per stage here, not 31.
 - @100K the division is arithmetic-inert (`ceil(100000 / 512) = 196 > 31`): 12.15 ms on the single-stage cheap shape, the band every previous record of that cell sits in (11.8–12.5 ms).
 - `single_unordered_heavy` / `heavy4` also carry the division (499 µs / 1.96 ms at 1K here) but their 1–4 µs per-item CPU work is the read, not the grant; they stay in "Worker-count curve at a fixed topology" above.
-- The `sharded_term_async` rows are the runtime-recycling posture: `async1_*` @1K reads 88–89 µs, i.e. the ~82 µs engine row plus the recycled runtime's attach, against the ~900 µs per-`run()` build the landing removed (−90 %). The feeder-only control's 1K/10K cells stay bimodal at this budget — one of three draws landed ~2.8× below the other two — so they carry no number.
+- The `sharded_term_async` rows are the runtime-recycling posture: `async1_*` @1K reads 88–89 µs, i.e. the ~82 µs engine row plus the recycled runtime's attach, against the ~900 µs per-`run()` build the landing removed (−90 %). The feeder-only control is the family's only geometry-paced row: its cell is a per-process mode set by how many CPU-bound threads the default 32-worker runtime puts on each physical core, not by the data (attribution and the reading protocol in [streaming-forensics.md](../streaming-forensics.md) "`async0_cheap`: per-process CPU-geometry mode"). Thirteen fresh-process draws on this tree read 55.3–63.8 µs @1K (median 60.1, 11 draws), 1.43–1.58 ms @10K (13/13) and 13.9–14.3 ms @100K (13/13, the recorded 14.16 ms sits in that band); two of the same thirteen 1K draws landed at 151/173 µs, which is the degraded mode the previous record saw as "bimodal" and could not number (the 10K 2.30 ms edge did not recur in any of the 13). Resolving the cell needs the fast-mode draws only, so the row is numbered at the mode the protocol fixes.
 - The `mixed_load` youpipe row below is a pre-fusion reading of the full streaming topology: `54c428a` (2026-09-24) fused pure-sync chains and its own A/B read this exact id 310.5 µs → 9.98 µs at 1K, so no default of 2026-12-09 is behind the gap. Today's cells, and the external anchors that rule out environment drift, are in "Mixed load" below.
 
 ### Mixed load (`mixed_load`)
@@ -533,6 +533,78 @@ ones whose topology the cap provably leaves unchanged (`multi*`, `multi3`,
 `with_fence`, `fence_infra`, `fence_pair*`), and they read flat. The
 inertness above 16K is arithmetic, not a measurement: `ceil(100000 / 512) =
 196 > 31`, pinned by `default_worker_division_is_n_aware`.
+
+## Worker-count curve at a fixed topology, and the policy it decides (2026-12-09)
+
+The division above prices the per-run setup against `n`. This pass prices the
+data plane against the **granted worker count** at a fixed `n`, for a stage
+that does almost nothing per item and for stages that do real work — the table
+the division's policy has to survive.
+
+Protocol: the `sharded_term` bench's `YOUPIPE_BENCH_STAGE_WORKERS=w` vehicle
+pins the stage under test (otherwise the default division decides), one fresh
+process per pin, `--no-ab` (solo arms, the `sharded` arm is read), medians of
+three interleaved draws per cell (ascending `1,2,4,8,16`, reversed, ascending
+again; the `24` and `31` cells come from two follow-up sweeps of the same
+shape), `--track-env YOUPIPE_BENCH_STAGE_WORKERS --no-resume --json <file>`,
+`taskset`-free on the 32-core host, same session. `heavy` is a 10 000-round
+linear recurrence (~1 µs/item at the folded ~0.095 ns/iter, see
+[attribution.md](attribution.md) "LLVM folds constant-iteration CPU work"),
+`heavy4` 40 000 rounds (~3.8 µs/item). Pin 32 is **not** a valid split anchor:
+32 pins + the feeder slot exceed the 32-thread pool, so `admit` falls back to
+dedicated OS threads (1K reads 712 µs vs the pool's 203 µs); the equal split
+above 16K is 31 and is measured as such.
+
+Cheap stage, `single_unordered_cheap`, per-run wall (ns/item in parentheses):
+
+| workers | 1K | 10K | 100K |
+| --- | --- | --- | --- |
+| 1 | 19.1 µs (19.1) | 125.0 µs (12.5) | 1.148 ms (11.5) |
+| 2 | 25.0 (25.0) | 122.4 (12.2) | 1.069 (10.7) |
+| 4 | 36.3 (36.3) | 127.1 (12.7) | 1.445 (14.5) |
+| 8 | 59.1 (59.1) | 357.9 (35.8) | 2.766 (27.7) |
+| 16 | 101.4 (101.4) | 627.9 (62.8) | 5.548 (55.5) |
+| 24 | 167.7 (167.7) | 1.103 ms (110.3) | 10.41 (104.1) |
+| 31 (the >16K split) | 203.4 (203.4) | 1.368 ms (136.8) | 8.438 (84.4) |
+
+@100K, heavy stages (same protocol):
+
+| workers | `heavy` (~1 µs) | `heavy4` (~3.8 µs) |
+| --- | --- | --- |
+| 1 | 955.9 ns/item (95.6 ms) | — |
+| 2 | 480.1 (48.0 ms) | — |
+| 4 | 242.0 (24.2 ms) | 953.4 (95.3 ms) |
+| 8 | 124.8 (12.5 ms) | 481.3 (48.1 ms) |
+| 16 | 65.9 (6.59 ms) | 244.4 (24.4 ms) |
+| 24 | 115.0 (11.5 ms) | 167.4 (16.7 ms) |
+| 31 | 135.7 (13.6 ms) | 185.2 (18.5 ms) |
+
+Read-out: the cheap stage's per-item cost is the crowd's claim cadence, so it
+grows with the grant at every `n` (1 → 31 workers: 19 → 203
+ns/item at 1K, 12.5 → 137 at 10K, 11.5 → 84 at 100K; the two top 100K cells
+swap order inside the family's draw band) and the 2-worker cell wins
+by 5–9x at 10K (against the 62.8–110.3 ns/item the 16–24-worker cells cost
+there, bracketing the division's 20-worker grant) and 7.9x at 100K. A stage that does real work inverts
+the ordering: at 1 µs/item the 2-worker cell costs 7.3x the 16-worker cell
+(480 vs 66 ns/item), and at 3.8 µs/item 5.7x (at 4 vs 24 workers). No single
+grant is right for both, at the same `n`: the `n`-only rule cannot see the
+per-item cost, so it cannot choose. The curve is also not monotone at the top
+— `heavy` peaks at 16, `heavy4` at 24, and both lose again toward the
+full split, where the run occupies every pool thread plus the caller-thread
+collector. The 100K cheap cells keep the family's ±40 % draw band (`31` reads
+84–117 ns/item across sessions) and are medians of the three draws, never a
+single one.
+
+Policy decision (closing todograph `stream-division-delivery-cap`): keep the
+division, ship the per-shape pin guidance ([tuning.md](../../advanced/tuning.md#worker-budget-across-stages-streaming)).
+A conservative default cap was rejected on this table: any cap low enough to
+serve the cheap stage (≤ 4) costs the 1 µs stage 3.7x and the 3.8 µs stage
+5.7x, while a cap high enough to leave the heavy rows flat (≥ 24) leaves the
+cheap stage 8–10x on the table. The compile-time-visible selector the last option
+wanted already exists on the call site that knows the closure's cost
+(`SyncStageOptions::workers`), so a second cost-hint knob would only duplicate
+it. The default division keeps pricing what it was built for (the per-run setup
+below 16K, inert above), and the pin is the cheap stage's escape hatch.
 
 ## No input-size cap on the async stage concurrency (2026-12-09)
 
