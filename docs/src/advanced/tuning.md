@@ -17,12 +17,13 @@ Every `YOUPIPE_*` knob parses through one grammar: unset or empty = the knob's d
 | `.ordered()` | reorder pass restoring input order | streaming | output must match input order |
 | `.fence(mode)` / `.fence_with(FenceOptions, mode)` | isolation at one stage boundary (`buffer` pin) | streaming | downstream must not see partial upstream |
 | `SyncStageOptions` / `AsyncStageOptions` | per-stage workers (sync) / io_concurrency (async) / buffer (both) | streaming | stages have unequal costs |
+| _(default division)_ | unpinned sync stages: equal split of `compute_workers`, capped at one worker per 512 items | streaming | the cap only binds below ~16K items — pin `workers` to override |
 | `with_sharded_terminal(bool)` | terminal fan-in channel shape — per-pipeline tier of `YOUPIPE_SHARDED_TERM` (default `true`; env shadows) | streaming | memory-shape only: many small pipelines in one process sharing the terminal rings |
 | `with_shard_depth(ShardDepth)` | sync sharded terminal's per-shard capacity floor — per-pipeline tier of `YOUPIPE_SHARD_DEPTH` (default `Default`: expand terminals floor at `Slots(16)`, everything else `Off`; env shadows) | streaming | non-default shapes only: a two-stage chain's terminal @100K wants `Slots(64)` (−5.6…−6.5 %); `Off` recovers the flat split on an expand terminal; the wrong tier regresses up to +58 % |
 | `with_chain_floor(ChainFloor)` | capacity floor tier of async-tailed / `Chunked`-fence chains — per-pipeline tier of `YOUPIPE_CHAIN_FLOOR` (default `ChainFloor::Default` = `min(n, 65536)` slots; env shadows) | streaming | one zero-CPU latency-critical chain in a process of default-tier chains → `Slots(16384)`; tight chain-wide backpressure → `Off` |
 | `with_async_tx_gate(AsyncTxGate)` | which hops of an async-tailed chain batch their sends — per-pipeline tier of `YOUPIPE_ASYNC_TX_BATCH` (default `AsyncTxGate::MixedOnly`; env shadows) | streaming (chains containing an async stage) | chasing a regression on one specific async chain → `Off` |
 | `ComputePool::new_pinned(n)` | workers pinned 1:1 to allowed CPUs | pools | tight loops of large saturated fused batches (**not** streaming — see [pools](pools.md)) |
-| `YOUPIPE_POOL_SPIN_BUDGET` | adaptive pre-park spin window (µs) over the pool idle loop's busy-spin arm — the budget grows on parks shorter than 4× the window and quarters on quiet parks (default off; `"1"` = 100 µs; a decimal ≥ 2 = an explicit window; an explicit `YOUPIPE_SPIN_ROUNDS` disarms it) | pools (fused batch terminals) | a tight driver loop submitting µs-scale batches back-to-back (−18…−22 % on 1K-item criterion batches); a measured loss on ≥100K-item batches and ms-scale cadences (see [dev/scheduler](../dev/scheduler.md)) |
+| `YOUPIPE_POOL_SPIN_BUDGET` | adaptive pre-park spin window (µs) over the pool idle loop's busy-spin arm — the budget grows on parks shorter than 4× the window and quarters on quiet parks (default off; `"1"` = 100 µs; a decimal ≥ 2 = an explicit window; an explicit `YOUPIPE_SPIN_ROUNDS` disarms it) | pools (fused batch terminals) | a tight driver loop submitting µs-scale batches back-to-back (−18…−22 % on 1K-item criterion batches); a measured loss on ≥100K-item batches, ms-scale cadences and the streaming expand family at 10 K (+16.2 %, see [dev/scheduler](../dev/scheduler.md)) |
 | `YOUPIPE_SHARDED_TERM` | terminal channel = per-worker SPSC shards (default on; `"0"` = shared ring; an explicit value shadows `with_sharded_terminal`) | streaming (sync/expand terminals) | leave on for multi-worker terminals; the shared ring only wins single-worker terminals, which never shard anyway |
 | `YOUPIPE_BATCH_RECV` | batched ring claims on the streaming data plane (default on, cap 64; `"0"` = per-item) | streaming | leave on; pairs with `YOUPIPE_SHARDED_TERM` — the two share the default |
 | `YOUPIPE_SHARDED_TERM_ASYNC` | async terminal channel = per-driver-group async shards | streaming (async terminals) | async-only chain whose feeder saturates the single output ring (niche; a measured loss on sync-fed async terminals) |
@@ -149,7 +150,9 @@ The worker idle backoff windows are runtime-overridable too:
 The defaults are A/B-tuned on the reference 32-core machine — widening or
 narrowing them measured as global regressions there (history in `sleep.rs`)
 — so treat them as experiment knobs for heterogeneous machines, not
-tuning levers with known upside.
+tuning levers with known upside. Re-measured against the input-size-aware
+default division (2 workers at 1 K, 20 at 10 K): no candidate moved a
+resolvable row, so the 32/32 default stands (readings in [dev/scheduler](../dev/scheduler.md)).
 
 The fused `.collect()` output-store policy defaults to **auto**:
 eligible 8-byte outputs of at least 8 MiB per whole batch are
@@ -346,6 +349,20 @@ the "stage 1 filled the pool, stage 2 starved" deadlock cannot occur. Pins
 exceeding the budget are silently clamped (later stages get 1 worker each) —
 if you need the pins honored exactly, give the pipeline a larger pool.
 
+The equal division is **`n`-aware**: an unpinned stage gets at most one
+worker per 512 input items (`ceil(n / 512)`). A granted worker's ring
+contention costs ~7 ns per item, and its per-run setup (ring construction,
+pool job submission) is linear in the grant, so a small input has nothing to
+amortize the crowd on — at 1K the streaming wall clock is monotone in the
+worker count (single stage: 26 µs at 1 worker, 194–211 µs at 30). The cap is
+inert above `512 × pool threads` items (16K at the default 32-core pool), so
+large runs keep the pool's division unchanged. A per-stage
+`SyncStageOptions::workers` pin is never capped by it; a
+`with_compute_workers` pin only sets the budget the division draws from, so
+an unpinned stage still gets `min(share, ceil(n / 512))`.
+Pin `workers` when you know a stage's per-item cost is high enough that more
+workers pay off below that size.
+
 ```rust
 use youpipe::prelude::*;
 
@@ -389,7 +406,12 @@ as the memory bound — each in-flight item holds its input and buffers.
 
 The items run on at most one driver task per runtime worker thread, each
 multiplexing its share of the cap, so a large `io_concurrency` costs no
-extra tasks: raising it from 128 to 4096 adds no per-run spawn cost.
+extra tasks: raising it from 128 to 4096 adds no per-run spawn cost. The
+fan-out is `min(io_concurrency, async_workers)`; do not cap `io_concurrency`
+by input size to shave tasks on a small `n` — measured 2026-12-09, every
+`ceil(n / K)` cap below the default regressed the 1K and 10K rows
+([benchmarks](../dev/benchmarks/streaming.md) "No input-size cap on the async
+stage concurrency"), each slot is admission parallelism, not setup.
 
 Override per stage when stages differ: a network stage wants ~512, a local
 disk stage ~16 — via

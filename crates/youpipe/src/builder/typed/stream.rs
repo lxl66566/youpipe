@@ -972,6 +972,11 @@ fn spawn_forwarder<M, Tx, R>(
 /// deadlock" failure mode. Pins therefore take effect in pipeline order
 /// only until the budget runs out; later stages get 1 worker each.
 ///
+/// The equal division is `n`-aware: an unpinned stage gets at most **one
+/// worker per 512 items** (`ceil(n / 512)`), because the per-item cost of a
+/// granted worker's ring contention (and the per-run setup) is not worth
+/// amortizing below that. Explicit `workers` pins are never capped by it.
+///
 /// When even 1 worker per sync stage does not fit the pool (or `run()`
 /// executes on a worker of the same pool), the runner leaves the pool
 /// alone and spawns dedicated OS threads instead — the request is then
@@ -1142,15 +1147,39 @@ pub struct StageBudget {
 
 impl StageBudget {
     /// The per-stage worker count for stages that did not pin one: subtract
-    /// the explicit claims from the pool, divide the rest equally (min 1).
-    pub(crate) fn default_workers(&self, pool_workers: usize) -> usize {
+    /// the explicit claims from the pool, divide the rest equally (min 1),
+    /// then cap at [`item_worker_cap`].
+    pub(crate) fn default_workers(&self, pool_workers: usize, n: usize) -> usize {
         let unspecified = self.stages.saturating_sub(self.explicit_stages);
         if unspecified == 0 {
             return 1;
         }
         let remaining = pool_workers.saturating_sub(self.explicit_workers);
-        (remaining / unspecified).max(1)
+        (remaining / unspecified).max(1).min(item_worker_cap(n))
     }
+}
+
+/// Items per granted worker in the default (unpinned) stage division: a stage
+/// gets at most `ceil(n / WORKER_ITEM_QUANTUM)` workers.
+///
+/// Per-item cost carries a ring-contention term proportional to the stage's
+/// grant (~7 ns per granted worker per item: one claim-side ring-head CAS
+/// cadence per item split over the crowd) while the per-run setup is linear
+/// in the grant as well, so at small `n` an equal division of the pool is
+/// slower than a handful of workers with no per-item work to amortize it on.
+/// The quantum only binds below `QUANTUM * pool_threads` items (16K at the
+/// default 32-core division) — above that the division is the pool's
+/// unchanged. Explicit pins (`with_compute_workers`,
+/// `SyncStageOptions::workers`) bypass the cap: [`StageBudget::default_workers`]
+/// divides only the unpinned remainder.
+const WORKER_ITEM_QUANTUM: usize = 512;
+
+/// Default worker cap for an `n`-item run, see [`WORKER_ITEM_QUANTUM`].
+///
+/// Floored at 1: the parking lease's reservation assumes every unpinned
+/// stage's `>= 1` grant (see `resolve_admission`).
+fn item_worker_cap(n: usize) -> usize {
+    n.div_ceil(WORKER_ITEM_QUANTUM).max(1)
 }
 
 // ── Ordering modes (todo #5: `ordered()` + `expand()` via batched payloads) ──
@@ -2012,7 +2041,9 @@ pub struct StreamCtx<'a, R: AsyncRuntime = DefaultRuntime> {
     /// Default per-stage compute-pool parallelism, set by `StreamPipe::run`
     /// from the worker budget: explicit `SyncStageOptions::workers` pins are
     /// deducted from `compute_workers` first, then the remainder is divided
-    /// equally across the unpinned sync stages (clamped to ≥ 1). A stage's
+    /// equally across the unpinned sync stages (clamped to ≥ 1) and capped at
+    /// one worker per [`WORKER_ITEM_QUANTUM`] items (an `n`-aware division —
+    /// the cap sets the topology, not just a hint). A stage's
     /// actual worker count is resolved in `StreamCtx::stage_workers`, which
     /// consults the stage's own `SyncStageOptions` before falling back here.
     /// Bridges (which have no options of their own) use this value directly;
@@ -6739,6 +6770,13 @@ struct Admission {
 /// Resolve the run's pool admission: the default per-stage compute-pool
 /// parallelism and the dispatch mode (pool jobs vs dedicated OS threads).
 ///
+/// The default division is `n`-aware: unpinned stages divide the pool's
+/// remaining thread slots but never exceed one worker per
+/// [`WORKER_ITEM_QUANTUM`] items ([`item_worker_cap`]), which is what sets
+/// the run's topology (ring capacities, shard count, worker grants) for a
+/// small input. Explicit worker pins are outside that division and
+/// uncapped.
+///
 /// The liveness invariant, the pool-scope lease rationale and the
 /// snapshot/CAS discipline live once on the shared [`admit`]; here only the
 /// stream-specific terms: the feeder-slot prediction and the fence
@@ -6769,7 +6807,7 @@ fn resolve_admission(
     // `test_fence_forwarder_counts_in_parking_lease_no_deadlock`).
     let fixed_jobs = feeder_slot + budget.fences;
     let d = admit(&pool, config, fixed_jobs, |worker_budget| {
-        let per_stage = budget.default_workers(worker_budget);
+        let per_stage = budget.default_workers(worker_budget, n);
         // Upper bound of granted workers: pins are additionally clamped
         // to `n` by `stage_workers`, so this never under-reserves.
         // `per_stage >= 1` (`default_workers` floors the division) and
@@ -7136,6 +7174,45 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The default division is `n`-aware: `ceil(n / 512)` workers per
+    /// unpinned stage, floored at 1, and explicit pins divide the pool
+    /// before the cap (they are not capped).
+    #[test]
+    fn default_worker_division_is_n_aware() {
+        let unpinned = StageBudget {
+            stages: 1,
+            fences: 0,
+            explicit_stages: 0,
+            explicit_workers: 0,
+        };
+        assert_eq!(unpinned.default_workers(32, 1), 1);
+        assert_eq!(unpinned.default_workers(32, 1_000), 2);
+        assert_eq!(unpinned.default_workers(32, 10_000), 20);
+        // Above `512 * pool_workers` the cap is inert: the pool's division
+        // runs unchanged.
+        assert_eq!(unpinned.default_workers(32, 100_000), 32);
+        assert_eq!(unpinned.default_workers(8, 16_000), 8);
+
+        // An explicit pin takes its workers off the pool first; the cap
+        // applies only to the unpinned remainder.
+        let pinned = StageBudget {
+            stages: 2,
+            fences: 0,
+            explicit_stages: 1,
+            explicit_workers: 8,
+        };
+        assert_eq!(pinned.default_workers(32, 1_000), 2);
+        let heavy_pin = StageBudget {
+            stages: 2,
+            fences: 0,
+            explicit_stages: 1,
+            explicit_workers: 32,
+        };
+        // The pool is exhausted by the pin: the unpinned stage keeps its
+        // floor of 1 rather than underflowing.
+        assert_eq!(heavy_pin.default_workers(32, 1_000), 1);
+    }
 
     /// todo #23 regression (deterministic): the drain must observe a task
     /// panic that is recorded *after* its channel sender dropped. On the

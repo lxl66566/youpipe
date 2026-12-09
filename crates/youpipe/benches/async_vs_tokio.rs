@@ -25,7 +25,7 @@ fn main() {
     // regime (the 10K midpoint interpolates and was dropped to keep the full
     // suite fast). Above 100K the channel handoff cost is fully amortised and
     // the numbers stop surfacing new information.
-    for size in [1_000usize, 100_000] {
+    for size in [1_000usize, 10_000, 100_000] {
         let n = size as u64;
         // The streaming engine takes ownership, so the harness hands the body
         // a fresh clone per execution (`bench_with_setup_mut`): the clone is

@@ -194,7 +194,7 @@ fn run(shape: Shape, v: Vec<u64>, split: bool) -> Vec<u64> {
 fn main() {
     common::init();
     let mut builder = RegistryBuilder::new();
-    for size in [1_000usize, 100_000] {
+    for size in [1_000usize, 10_000, 100_000] {
         let n = size as u64;
         for shape in SHAPES {
             // `split` = separate worker populations, `merged` = hand-composed

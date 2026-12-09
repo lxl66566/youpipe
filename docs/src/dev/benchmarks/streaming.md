@@ -373,6 +373,189 @@ Conclusion: at 1K the per-run setup is **11–18 µs on a single-stage chain and
 
 The worker-count roll that came out of this attribution is recorded as its own item (todograph `stream-worker-division-1k`): at a *fixed* topology and 1K items the default division is monotone-slower with more workers (`single_unordered_cheap` 1K: 1 worker 26–30 µs, 2 workers 22–27 µs, 4 workers 33–35 µs, 8 workers 57–65 µs, 16 workers 108 µs, 30 workers 194–211 µs; the fence chain at 1K: 29/33/44/66 µs at 1/2/4/8 workers per stage), a ~7 ns/worker/item contention term that no realistic per-item work amortizes at small n. Changing the default worker division is a policy decision (it also sets the topology), so it is not taken here.
 
+## Input-size-aware worker division (2026-12-09)
+
+The roll above was taken with the topology held fixed; this landing makes the
+default division itself `n`-aware: an unpinned sync/expand stage gets
+`min(equal split of compute_workers, ceil(n / 512))` (`WORKER_ITEM_QUANTUM`,
+[streaming.md](../streaming.md) "Default division"), explicit per-stage
+worker pins
+uncapped, inert above `512 × pool_threads` items. Because the cap *is* the
+division, the per-stage ring capacities, the shard count and the lease
+reservation shrink with it.
+
+Protocol: cross-build replay interleave (`--compare <base fp>`, the baseline
+executable re-spawned from the history cache), `--precision 1`, `--max-time`
+6–8 s, `taskset -c 1-31`, base = `1100289`, candidate = the landing commit;
+36 core-seconds of confirming draws included. The 10K tier was measured by
+temporarily adding the midpoint to the four streaming targets (kept only in
+`sharded_term` / `async_vs_tokio` / `sync_fuse` — the streaming topologies
+where the cap actually binds — and reverted in `mixed_load`, whose rows are
+fused pass-throughs and library anchors).
+
+`sharded_term`, `sharded` arm (the default terminal):
+
+| id @1K | candidate | Δ% | verdict |
+| --- | --- | --- | --- |
+| `single_unordered_cheap` | 25.24 µs | −86.1 | improved |
+| `single_unordered_cpu` | 24.89 µs | −86.4 | improved |
+| `single_ordered_cpu` | 27.20 µs | −85.4 | improved |
+| `multi2_cheap` | 34.01 µs | −75.0 | improved |
+| `multi2_cpu` | 34.63 µs | −75.9 | improved |
+| `multi2_ordered_cpu` | 35.37 µs | −75.1 | improved |
+| `multi3_cpu` | 40.71 µs | −65.9 | improved |
+| `expand_cheap` | 39.03 µs | −79.2 | improved |
+| `expand_cpu` | 41.52 µs | −80.0 | improved |
+| `expand_f4_cheap` | 37.72 µs | −82.0 | improved |
+| `expand_ordered` | 66.64 µs | −30.6 | improved (unconfirmed) |
+| `workers2_cpu` (pin 2, control) | 25.58 µs | −6.8 | inconclusive |
+
+At 10K the cap gives 20 workers instead of 31, and at 100K it is inert:
+
+| id | @10K | Δ% | @100K | Δ% |
+| --- | --- | --- | --- | --- |
+| `single_unordered_cheap` | 885.6 µs | −34.0 | — | unresolved |
+| `single_unordered_cpu` | 893.7 µs | −33.3 | — | unresolved |
+| `single_ordered_cpu` | 940.5 µs | −33.9 | — | unresolved |
+| `expand_cheap` | 1.294 ms | −15.2 | 12.26 ms | unresolved |
+| `expand_cpu` | 1.292 ms | −26.8 | 12.19 ms | unresolved |
+| `expand_f4_cheap` | 2.392 ms | −12.0 (unconf.) | 21.6 ms | unresolved |
+| `expand_ordered` | 1.161 ms | −25.6 (unconf.) | 10.97 ms | unresolved |
+| `multi2_cheap` | 939.5 µs | −0.1 (unchanged) | 9.248 ms | −0.2 (unchanged) |
+| `multi2_cpu` | 908.7 µs | −0.2 (unchanged) | 9.137 ms | −7.7 (unconf.) |
+| `multi2_ordered_cpu` | 958.7 µs | −1.8 | 9.397 ms | −1.2 |
+| `multi3_cpu` | 704.6 µs | −0.0 (unchanged) | 6.552 ms | −0.7 |
+| `workers2_cpu` (pin 2) | 126.9 µs | −42.2 (unconf.) | 994.1 µs | −37.6 |
+
+`stream_pipeline` / `sync_fuse` (the fence chain is 3 stages, so the cap is
+inert at 10K already):
+
+| id | candidate | Δ% | verdict |
+| --- | --- | --- | --- |
+| `stream_pipeline/with_fence/1000` | 37.32 µs | −76.6 | improved (confirmed) |
+| `stream_pipeline/with_fence/10000` | 942.7 µs | −0.9 | inconclusive |
+| `stream_pipeline/with_fence/100000` | 8.563 ms | −0.0 | unchanged |
+| `sync_fuse/fence_infra/1000` | 38.14 µs | −70.6 | improved |
+| `sync_fuse/fence_infra/10000` | 918.5 µs | +0.3 | unchanged |
+| `sync_fuse/fence_infra/100000` | 8.632 ms | +0.7 | inconclusive |
+| `sync_fuse/cancel_pair_cpu/1000` (split / merged) | 34.47 / 25.46 µs | −75.9 / −86.5 | improved |
+| `sync_fuse/cancel_pair_cpu/10000` (split / merged) | 910 / 886 µs | −0.4 / −49.9 | flat / improved |
+| `sync_fuse/fence_pair_cpu/1000` (split / merged) | 46.01 / 37.20 µs | −53.6 / −71.9 | improved |
+| `sync_fuse/fence_pair_cheap/10000` (split) | 674.4 µs | +1.5 | regressed |
+
+Drift controls flat: `mixed_load/rayon_par_iter` +0.55 / +0.28 / −0.81 % on
+the probe's 1K/10K/100K axis (+0.21 / +0.21 % on the committed 1K/100K axis
+of the replay below), `mixed_load/tokio_spawn_blocking_cpu` +3.9 / −16.2 /
++2.3 % (that id's own 10K spread is ±10 %). The fused pass-through rows (`stream_pipeline/single_stage_*`,
+`multi_stage_2`, `mixed_load/youpipe_stream_cpu`) are code-untouched — the
+fused terminal returns before admission — and read |Δ| ≤ 8.4 % except
+`youpipe_stream_cpu/100000` +6.0 %, the documented fused-leaf layout band
+(same class as the 2026-11-05 +4.5 % on that id).
+
+The `sync_fuse` split/merged gap shrinking at 1K (−75.9 vs −86.5 %, i.e. the
+hand-composed chain no longer pulls ahead) is the division removing the
+per-population crowd, not a fusion effect.
+
+A second-session replay of the same gate (base re-recorded in-session,
+`--precision 3 --max-time 3s`) reads the same shape and pins the error bar:
+`with_fence` 1K −72.0 %, `fence_infra` 1K −72.6 %, `sharded_term` 1K
+−58…−87 % (`multi2/3` −63…−75 %), 10K single-stage −19…−55 % with `multi2/3`
+within ±0.9 %, and the 100K rows the cap leaves topologically unchanged
+within ±2 % (`multi*`, `fence_infra` +0.05 %, `with_fence` −0.04 %). The
+inert 100K `single*` / `expand_ordered` cells read −16…−24 %
+("improved") in that same replay, which is the family's bimodality, not the
+rule. Fused pass-through (`stream_pipeline/single_stage_*`, `multi_stage_2`,
+`mixed_load/youpipe_stream_cpu`) stayed |Δ| ≤ 1.5 % except
+`youpipe_stream_cpu/100000` −5.6 % (unconfirmed). The pinned `workers2_cpu`
+control (identical topology both sides) reads +2.0 % at 1K with forced
+confirmation draws and is compared against the stored run's 0.65 ms 100K draw
+(+63.7 % there): cheap-and-micro ids skip the confirmation draw and that
+100K reference is not stable, so the cell is `inconclusive`, not a
+regression.
+
+Resolution limit of the harness on this family: a **base-vs-base placebo**
+(`--compare` against the binary's own fingerprint, both protocols) reads
+−0.2…−3.1 % at 1K, +8.3 % at 10K, and **−10.9…−39.6 % at 100K on the
+single-stage sharded rows** (identical code both sides) — that family is
+bimodal per process, so its 100K cells are reported as `unresolved`: they
+flip sign run to run while the base's own recorded median sits in the same
+10.7–12.5 ms band as the candidate's. The 100K cells that *do* resolve are the
+ones whose topology the cap provably leaves unchanged (`multi*`, `multi3`,
+`with_fence`, `fence_infra`, `fence_pair*`), and they read flat. The
+inertness above 16K is arithmetic, not a measurement: `ceil(100000 / 512) =
+196 > 31`, pinned by `default_worker_division_is_n_aware`.
+
+## No input-size cap on the async stage concurrency (2026-12-09)
+
+The sync division's async twin was measured and falsified before landing: an
+unpinned async stage was to admit at most `ceil(n / K)` driver tasks instead
+of its `io_concurrency` (128), on the premise that a 1K run spawns 128 tasks
+(`Box::pin` + spawn + per-task setup) where a handful suffices. Two structural
+facts refute the premise before the bench does:
+
+- `MuxPlan::new(concurrency, parallelism)` spawns
+  `min(io_concurrency, runtime workers)` drivers — 31 at the default 32-worker
+  runtime, for every `n >= 31`. `io_concurrency` is the stage's **in-flight
+  admission bound**; it was never a task count.
+- `StreamCtx::stage_io_concurrency` already clamps to `[1, n]`.
+
+The one-task-per-slot shape the premise describes exists under
+`YOUPIPE_ASYNC_MUX=0`, and its documented A/B prices the whole crowd at
+**+2.8…+3.7 % @1K** on the instant-future `sharded_term_async/async1_*` rows
+("Async stage drivers" in [../streaming.md](../streaming.md)) — the cost the
+default mux policy already removes.
+
+Protocol: same-binary env pin (`YOUPIPE_BENCH_IO_CONCURRENCY`, temporary and
+reverted with the campaign) against a stored default run, tourbillon replay
+interleave, `--precision 1 --max-time 10s`, `taskset -c 1-31`,
+`--confirm-draws 2`; a 10K midpoint was temporarily added to
+`sharded_term_async` (reverted) because it is the only **solo** async-stage
+target with a history comparison — the `sync_fuse` async tail is registered as
+an `ab_pair`, whose arms carry no cross-build row. Explicit pins (`io_async`
+pins 512 in its own bodies) are outside the rule by construction and
+unchanged.
+
+Δ vs the stored 128-slot default, `sharded_term_async` (1K rows ~0.92 ms,
+10K rows ~2.05 ms; the pair counts are small because each row's CI settles
+after a few cheap pairs):
+
+| id | pin 2 @1K (rule value) | pin 16 @1K | pin 20 @10K (rule value) |
+| --- | --- | --- | --- |
+| `async1_cheap` | +7.3 regressed | +13.0 regressed | +10.9 regressed |
+| `async1_cpu` | +5.8 regressed | +10.6 regressed | +20.2 regressed |
+| `async1_ordered_cpu` | +11.0 unconfirmed | +12.8 regressed | +12.5 regressed |
+| `async0_cheap` (feeder-only control) | −1.4 inconclusive | +5.9 regressed | +54.1 regressed |
+
+An earlier pass on the same family read pin 4 at +7.4…+11.2 % and pin 16 at
++5.5…+16.9 %. The feeder-only control is the only row that ever leaned faster
+(pin 4 −1.3 %, inconclusive). The cap would be inert above
+`512 × 128 = 64K` items, so no 100K row is in scope.
+
+A base-vs-base placebo (same environment, `--compare` the run's own stored
+rows) reads −0.01 / +0.50 / +0.72 / +3.41 % (the last on 16 pairs; the other
+three on 128–1024), so the harness resolves a ~3 % effect there; every pin
+row above leans the opposite way from the rule's premise.
+
+Mechanism: each removed slot is removed admission parallelism. Instant futures
+resolve on their driver's inline poll, so the stage is CPU-parallel across the
+drivers and a smaller fan-out serializes the same items over fewer runtime
+threads. The sync side's counter-term (a granted worker's ~7 ns/worker/item
+ring-contention cadence) has no async twin — the drivers contend on the shared
+intake ring, but the claim batch is already clamped to each driver's free
+admission capacity.
+
+Caliber caveat: these rows are ~90 % per-run tokio runtime construction.
+Temporarily attaching a process-static `TokioPool` to the bench (reverted)
+drops the 1K rows from ~920 µs to ~90 µs, i.e. the ~105 µs that pin 16 adds to
+the row is engine work on a ~91 µs engine row — the cap roughly doubles the
+async path's own cost. `acquire_async` builds the runtime per run by design
+(attach `.with_async_pool` to reuse it); the bench's own missing pool reuse is
+filed as todograph `sharded-term-async-runtime-reuse`.
+
+Verdict: the sync division's input-size cap has no async twin. `io_concurrency`
+stays the per-stage/pipeline knob with its `[1, n]` clamp and the
+`min(io_concurrency, runtime workers)` driver policy; no cap landed.
+
 ## Sharded-terminal shard depth (`YOUPIPE_SHARD_DEPTH`, todo #48, 2026-11-08)
 
 r5 attribution read the collector's batch claims clustering at the shard

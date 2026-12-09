@@ -163,7 +163,9 @@ fn run(shape: Shape, v: Vec<u64>, sharded: bool) -> Vec<u64> {
 fn main() {
     common::init();
     let mut builder = RegistryBuilder::new();
-    for size in [1_000usize, 100_000] {
+    // 1K / 10K / 100K: the default stage division caps at one worker per 512
+    // items, so 10K is the only tier where the cap binds partially.
+    for size in [1_000usize, 10_000, 100_000] {
         let n = size as u64;
         for shape in SHAPES {
             // `sharded` = per-worker SPSC shards, `shared` = shared MPSC ring.

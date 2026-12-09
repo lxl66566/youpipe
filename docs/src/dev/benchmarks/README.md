@@ -32,7 +32,7 @@ perf/bench-suite/bench-full.sh
 cargo bench -p youpipe --bench sync_vs_rayon -- --precision 1
 ```
 
-The size axes live in the bench sources themselves: every group's hardcoded size list is its two anchors (regime endpoints; the dropped midpoints interpolate monotonously — each group's comment records which points were dropped and why, e.g. `sync_filter`'s 10K or `io_async`'s 500).
+The size axes live in the bench sources themselves: every group's hardcoded size list is its anchors (regime endpoints; dropped midpoints interpolate monotonously — each group's comment records which points were dropped and why, e.g. `sync_filter`'s 10K or `io_async`'s 500). The streaming-topology targets (`sharded_term`, `async_vs_tokio`, `sync_fuse`) keep a 10K midpoint because the default stage division is input-size aware (`ceil(n / 512)` workers per unpinned stage) and 10K is the only tier where the cap binds partially — 1K binds it fully, 100K not at all.
 
 For A/B verdicts prefer the built-in `--compare` / `ab_pair` interleave over back-to-back full-group passes: the stream family has ±10 % inter-run drift, the 100 K fused family is subject to the whole-group measurement trap documented in [attribution.md](attribution.md), and adaptive solo sampling is vulnerable to the bistable modes below.
 
